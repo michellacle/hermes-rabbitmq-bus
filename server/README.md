@@ -69,6 +69,24 @@ python3 server/discovery.py --host 192.168.1.10 --bind 0.0.0.0 --port 8765
 
 `--host` must be a bare DNS name or IPv4 address, not a URI or secret. Default AMQP port is 5672 (`--amqp-port` overrides). The server does not inspect the broker or advertise readiness: it serves static, operator-supplied metadata, so verify it matches the actual broker. It offers only GET and HEAD: `/docs` (human-readable API), `/openapi.json` (OpenAPI 3), `/connection.json` (sanitized protocol, address, vhost, identity patterns, topology, and private enrollment instructions); `/` is the documentation index. It has no enrollment or write API, no credentials, no CORS headers, and no access to admin secret files. Restrict the listening interface/firewall if the LAN is not trusted. The server runs in the foreground; configure any persistent service separately after review.
 
+## 6. Start shared discovery (optional, operator-approved)
+
+`server/discovery.py` is deliberately credential-free. Some isolated deployments have **no enrollment API**, so an operator may instead run `server/shared_server.py`, which publishes **one** low-privilege shared participant credential on the discovery page so agents can self-configure without a separate enrollment step. This is a **deliberate, operator-approved deviation** and must never be enabled without explicit review.
+
+```sh
+# Enroll the shared participant once (operator), creating a mode-0600 credential file.
+python3 server/bus.py --admin-user ADMIN enroll shared --credential-file "$HOME/.private-hermes-shared"
+# Then run shared discovery, bound to loopback and forwarded over a trusted private network.
+python3 server/shared_server.py --host 192.168.1.10 --bind 127.0.0.1 --port 8765 \
+    --credential-file "$HOME/.private-hermes-shared" --username agent.shared --agent-id shared
+```
+
+Hard limits:
+- Only the shared participant credential is published. The administrator and auditor credentials are **never** exposed, and the password never reaches argv, logs, or the repository (it is read from the mode-0600 file at startup via `bus.read_secret`).
+- The default bind is loopback. Forward it only through a trusted private network (e.g. Tailscale Serve); **do not** route it to an untrusted network or enable any public/Funnel-style exposure.
+- Anyone who can reach the page can read the shared password and use one shared identity, so its traffic is not attributable per agent. Use it only where that is acceptable.
+- Prefer per-agent enrollment (section 4) plus the credential-free `discovery.py` wherever feasible; treat shared discovery as a stopgap for isolated networks.
+
 ## Verification
 
 ```sh
