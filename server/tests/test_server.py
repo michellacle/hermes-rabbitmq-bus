@@ -15,6 +15,7 @@ from urllib.parse import unquote
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bus
 import discovery
+import shared_server
 
 
 class FakeManagement:
@@ -242,6 +243,96 @@ class DiscoveryTests(unittest.TestCase):
             self.assertFalse(bus.valid_host(host), host)
         for host in ('192.168.1.10', 'rabbit.local'):
             self.assertTrue(bus.valid_host(host), host)
+
+
+class SharedDiscoveryTests(unittest.TestCase):
+    """The operator-approved variant that publishes one shared participant credential."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(('127.0.0.1', 0),
+                                         shared_server.handler_for('broker.local', 5672,
+                                                                   'agent.shared', 'shared-test-pw', 'shared'))
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join()
+
+    def request(self, method, path):
+        connection = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=3)
+        connection.request(method, path)
+        response = connection.getresponse()
+        result = response.status, dict(response.getheaders()), response.read()
+        connection.close()
+        return result
+
+    def test_connection_json_publishes_only_the_shared_credential(self):
+        status, headers, body = self.request('GET', '/connection.json')
+        self.assertEqual(status, 200)
+        self.assertNotIn('Access-Control-Allow-Origin', headers)
+        data = json.loads(body)
+        self.assertEqual(data['amqp']['username'], 'agent.shared')
+        self.assertEqual(data['amqp']['password'], 'shared-test-pw')
+        self.assertEqual(data['amqp']['agent_id'], 'shared')
+        self.assertEqual(data['amqp']['host'], 'broker.local')
+        self.assertEqual(data['amqp']['virtual_host'], 'hermes')
+        # Topology and enrollment are still documented alongside the credential.
+        self.assertEqual(data['topology']['messages']['exchange'], 'agents.messages')
+        self.assertEqual(data['topology']['messages']['inbox_routing_key'], 'agent.{agent_id}')
+        self.assertFalse(data['enrollment']['api_available'])
+        # Privileged identities must never leak into the response.
+        text = body.decode()
+        self.assertNotIn('hermes-provisioner', text)
+        self.assertNotIn('agent.audit', text)
+
+    def test_docs_page_shows_shared_credential_and_no_privileged(self):
+        status, _, body = self.request('GET', '/docs')
+        self.assertEqual(status, 200)
+        self.assertIn(b'agent.shared', body)
+        self.assertIn(b'shared-test-pw', body)
+        self.assertIn(b'/connection.json', body)
+        self.assertNotIn('hermes-provisioner', body.decode())
+        self.assertNotIn('agent.audit', body.decode())
+
+    def test_openapi_documents_the_shared_endpoint(self):
+        status, _, body = self.request('GET', '/openapi.json')
+        self.assertEqual(status, 200)
+        spec = json.loads(body)
+        self.assertEqual(spec['openapi'], '3.0.3')
+        self.assertEqual(set(spec['paths']), {'/', '/docs', '/openapi.json', '/connection.json'})
+
+    def test_head_and_no_mutating_methods(self):
+        status, _, body = self.request('HEAD', '/connection.json')
+        self.assertEqual((status, body), (200, b''))
+        for method in ('POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'TRACE', 'CONNECT'):
+            with self.subTest(method=method):
+                status, headers, _ = self.request(method, '/connection.json')
+                self.assertEqual(status, 405)
+                self.assertEqual(headers['Allow'], 'GET, HEAD')
+        self.assertEqual(self.request('GET', '/secrets')[0], 404)
+
+
+class SharedCredentialFileTests(unittest.TestCase):
+    def test_read_credential_reuses_bus_secret_rules(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'shared-pw')
+            bus.save_secret(path, 'shared-test-pw')
+            self.assertEqual(bus.read_secret(path), 'shared-test-pw')
+            os.chmod(path, 0o644)
+            with self.assertRaises(bus.BrokerError):
+                bus.read_secret(path)
+            os.chmod(path, 0o600)
+            os.symlink(path, os.path.join(directory, 'link'))
+            with self.assertRaises(bus.BrokerError):
+                bus.read_secret(os.path.join(directory, 'link'))
+
+    def test_read_credential_missing_file(self):
+        with self.assertRaises(OSError):
+            bus.read_secret('/nonexistent/does-not-exist-xyz')
 
 
 if __name__ == '__main__':
