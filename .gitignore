@@ -1,0 +1,17 @@
+# Local runtime, credentials, and operational data
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+.env
+.env.*
+!.env.example
+logs/
+audit-logs/
+tickets/
+*.jsonl
+*.log
+*.key
+*.pem
+.rabbitmq-data/
+.DS_Store
