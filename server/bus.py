@@ -82,10 +82,14 @@ def ensure_exchange(api, name, exchange_type):
 def ensure_queue(api, name):
     path = f'queues/{segment(VHOST)}/{segment(name)}'
     old = api.request('GET', path, missing_ok=True)
-    desired = {'durable': True, 'auto_delete': False, 'arguments': {}}
+    desired = {'durable': True, 'auto_delete': False, 'arguments': {'x-queue-type': 'classic'}}
     if old is None:
         api.request('PUT', path, desired)
-    elif any(old.get(k) != v for k, v in desired.items()) or old.get('exclusive', False):
+    elif (old.get('durable') is not True or old.get('auto_delete') is not False
+          or old.get('exclusive', False) or old.get('type', 'classic') != 'classic'
+          or old.get('arguments') not in ({}, {'x-queue-type': 'classic'})):
+        # Older brokers may omit the implicit classic type, while newer
+        # versions return it in arguments even if it was not requested.
         raise BrokerError(f"Existing queue {name} differs; refusing to modify it")
 
 

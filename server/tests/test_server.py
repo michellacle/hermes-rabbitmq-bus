@@ -58,6 +58,48 @@ class ProvisioningTests(unittest.TestCase):
         self.assertEqual(self.api.objects['exchanges/hermes/agents.messages']['type'], 'direct')
         self.assertEqual(self.api.objects['exchanges/hermes/agents.lifecycle']['type'], 'topic')
         self.assertTrue(self.api.objects['queues/hermes/audit.log']['durable'])
+        self.assertEqual(self.api.objects['queues/hermes/audit.log']['arguments'], {'x-queue-type': 'classic'})
+
+    def test_setup_accepts_broker_reported_classic_queue_type(self):
+        bus.setup(self.api)
+        # RabbitMQ 4.4's management API adds this even when the queue was
+        # originally declared with an empty arguments object.
+        queue = self.api.objects['queues/hermes/audit.log']
+        queue['arguments'] = {'x-queue-type': 'classic'}
+        queue['type'] = 'classic'
+        self.api.calls.clear()
+        bus.setup(self.api)
+        self.assertTrue(all(method == 'GET' for method, _, _ in self.api.calls))
+
+    def test_setup_accepts_legacy_implicit_classic_queue(self):
+        for reports_type in (True, False):
+            with self.subTest(reports_type=reports_type):
+                api = FakeManagement()
+                bus.setup(api)
+                queue = api.objects['queues/hermes/audit.log']
+                queue['arguments'] = {}
+                if reports_type:
+                    queue['type'] = 'classic'
+                api.calls.clear()
+                bus.setup(api)
+                self.assertTrue(all(method == 'GET' for method, _, _ in api.calls))
+
+    def test_setup_rejects_incompatible_queue_type_and_arguments(self):
+        for arguments, queue_type in (({'x-queue-type': 'quorum'}, 'quorum'),
+                                      ({}, 'quorum'),
+                                      ({'x-queue-type': 'classic'}, 'quorum'),
+                                      ({'x-queue-type': 'quorum'}, 'classic'),
+                                      ({'x-queue-type': 'classic', 'x-message-ttl': 1000}, 'classic')):
+            with self.subTest(arguments=arguments, queue_type=queue_type):
+                api = FakeManagement()
+                bus.setup(api)
+                queue = api.objects['queues/hermes/audit.log']
+                queue['arguments'] = arguments
+                queue['type'] = queue_type
+                api.calls.clear()
+                with self.assertRaises(bus.BrokerError):
+                    bus.setup(api)
+                self.assertTrue(all(method == 'GET' for method, _, _ in api.calls))
 
     def test_existing_incompatible_resources_are_not_overwritten(self):
         bus.setup(self.api)
