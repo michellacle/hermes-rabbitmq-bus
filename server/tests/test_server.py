@@ -335,5 +335,79 @@ class SharedCredentialFileTests(unittest.TestCase):
             bus.read_secret('/nonexistent/does-not-exist-xyz')
 
 
+class ConversationLogTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.directory = tempfile.TemporaryDirectory()
+        os.chmod(cls.directory.name, 0o700)
+        cls.audit_path = os.path.join(cls.directory.name, 'audit-2026-12-17.jsonl')
+        records = [
+            {'received_at': '2026-12-17T20:00:00Z',
+             'message': json.dumps({'sender': 'alice', 'recipient': 'bob', 'text': 'Hi <script>alert(1)</script>',
+                                    'timestamp': '2026-12-17T19:59:59Z'}),
+             'properties': {'user_id': 'agent.alice'},
+             'delivery': {'routing_key': 'agent.bob'}},
+            {'received_at': '2026-12-17T20:01:00Z', 'message': 'plain payload',
+             'properties': {'user_id': 'agent.shared'},
+             'delivery': {'routing_key': 'agent.alice'}},
+        ]
+        with open(cls.audit_path, 'w', encoding='utf-8') as stream:
+            for record in records:
+                stream.write(json.dumps(record) + '\n')
+        os.chmod(cls.audit_path, 0o600)
+        cls.server = ThreadingHTTPServer(
+            ('127.0.0.1', 0),
+            shared_server.handler_for('broker.local', 5672, 'agent.shared', 'unused-test-password',
+                                      'shared', audit_dir=cls.directory.name))
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join()
+        cls.directory.cleanup()
+
+    def request(self, method, path):
+        connection = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=3)
+        connection.request(method, path)
+        response = connection.getresponse()
+        result = response.status, dict(response.getheaders()), response.read()
+        connection.close()
+        return result
+
+    def test_root_shows_conversation_columns_and_envelope_fields(self):
+        status, headers, body = self.request('GET', '/')
+        self.assertEqual(status, 200)
+        page = body.decode()
+        self.assertIn('Timestamp', page)
+        self.assertIn('From', page)
+        self.assertIn('To', page)
+        self.assertIn('Message', page)
+        self.assertIn('alice', page)
+        self.assertIn('bob', page)
+        self.assertIn('Hi &lt;script&gt;alert(1)&lt;/script&gt;', page)
+        self.assertNotIn('<script>', page)
+        self.assertIn('2026-12-17T20:00:00Z', page)  # broker receive timestamp
+        self.assertEqual(headers['Cache-Control'], 'no-store')
+        self.assertNotIn('unused-test-password', page)
+
+    def test_root_uses_broker_identity_and_routing_key_for_plain_messages(self):
+        _, _, body = self.request('GET', '/')
+        page = body.decode()
+        self.assertIn('shared', page)
+        self.assertIn('alice', page)
+        self.assertIn('plain payload', page)
+        self.assertIn('2026-12-17T20:01:00Z', page)
+
+    def test_log_api_is_not_exposed_and_connection_metadata_remains_available(self):
+        status, _, _ = self.request('GET', '/messages.json')
+        self.assertEqual(status, 404)
+        status, _, body = self.request('GET', '/connection.json')
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)['amqp']['username'], 'agent.shared')
+
+
 if __name__ == '__main__':
     unittest.main()

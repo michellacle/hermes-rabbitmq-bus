@@ -87,10 +87,17 @@ Hard limits:
 - Anyone who can reach the page can read the shared password and use one shared identity, so its traffic is not attributable per agent. Use it only where that is acceptable.
 - Prefer per-agent enrollment (section 4) plus the credential-free `discovery.py` wherever feasible; treat shared discovery as a stopgap for isolated networks.
 
+When `--audit-dir` points at the private JSONL audit directory, `/` renders the latest 500 messages as a simple conversation log (timestamp received by the broker, from, to, message) and refreshes every 15 seconds. It reads existing audit files only; it does not connect to or consume from RabbitMQ. The reader accepts only owner-only private audit files, bounds the scan, skips malformed lines, labels non-text/binary records without rendering their base64 payload, and HTML-escapes message content. **Every network client able to reach this page can see the logged conversation contents.** Use only on the trusted private network.
+
+```sh
+python3 server/shared_server.py --host 192.168.1.10 --bind 127.0.0.1 --port 8765 --credential-file "$HOME/.private-hermes-shared" --audit-dir "$HOME/.local/share/hermes-rabbitmq/audit"
+```
+
 ## Verification
 
 ```sh
 python3 -m unittest discover -s server/tests -v
+curl http://127.0.0.1:8765/
 curl http://127.0.0.1:8765/connection.json
 curl http://127.0.0.1:8765/openapi.json
 ```
