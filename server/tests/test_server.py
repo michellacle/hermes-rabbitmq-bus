@@ -128,6 +128,42 @@ class ProvisioningTests(unittest.TestCase):
         self.assertEqual(before, self.api.objects)
         self.assertTrue(all(method == 'GET' for method, _, _ in self.api.calls))
 
+    def test_registry_agents_are_read_only_publishers_and_gateway_is_exchange_limited(self):
+        bus.setup(self.api)
+        bus.enroll(self.api, 'alice', 'private', allow_direct_publish=False)
+        self.assertEqual(self.api.objects['permissions/hermes/agent.alice'], {
+            'configure': '^$', 'write': '^$', 'read': r'^inbox\.alice$'})
+
+        username = bus.enroll_message_gateway(self.api, 'gateway-private')
+        self.assertEqual(username, bus.HTTP_GATEWAY_USER)
+        self.assertEqual(self.api.objects['users/' + username]['tags'], '')
+        self.assertEqual(self.api.objects['permissions/hermes/' + username], {
+            'configure': '^$', 'write': '^agents[.]messages$', 'read': '^$'})
+        self.assertTrue(bus.verify_message_gateway(self.api))
+        self.api.objects['users/' + username]['tags'] = 'administrator'
+        with self.assertRaises(bus.BrokerError):
+            bus.verify_message_gateway(self.api)
+
+    def test_lockdown_existing_publisher_revokes_only_write_permission(self):
+        bus.setup(self.api)
+        bus.enroll(self.api, 'alice', 'private')
+        self.api.calls.clear()
+        self.assertEqual(bus.lockdown_publisher(self.api, 'alice'), 'agent.alice')
+        path = 'permissions/hermes/agent.alice'
+        self.assertEqual(self.api.objects[path], {
+            'configure': '^$', 'write': '^$', 'read': r'^inbox\.alice$'})
+        self.assertEqual([method for method, item, _ in self.api.calls
+                          if item == path], ['GET', 'PUT'])
+        self.api.calls.clear()
+        bus.lockdown_publisher(self.api, 'alice')
+        self.assertEqual([method for method, item, _ in self.api.calls if item == path], ['GET'])
+
+    def test_lockdown_rejects_invalid_or_missing_participant(self):
+        for name in ('../alice', 'audit', 'Missing'):
+            with self.subTest(name=name), self.assertRaises(bus.BrokerError):
+                bus.lockdown_publisher(self.api, name)
+        self.assertEqual(self.api.calls, [])
+
     def test_auditor_can_only_consume_its_queue(self):
         bus.enroll_auditor(self.api, 'private')
         perms = self.api.objects['permissions/hermes/agent.audit']

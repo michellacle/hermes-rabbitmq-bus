@@ -69,7 +69,7 @@ async def main():
     bob.set_message_handler(simulated_gateway_handler)
     try:
         with mock.patch.object(plugin_adapter, "Consumer", MemoryConsumer), \
-             mock.patch.object(plugin_adapter, "publish_once", side_effect=publish), \
+             mock.patch.object(plugin_adapter, "publish_message", side_effect=publish), \
              mock.patch.object(plugin_client, "publish_once", side_effect=publish), \
              mock.patch.object(plugin_tools.Config, "load", return_value=alice_cfg):
             assert await alice.connect()

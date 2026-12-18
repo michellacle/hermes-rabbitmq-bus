@@ -29,6 +29,16 @@ class ProtocolTests(unittest.TestCase):
         with self.assertRaises(TypeError):  # callers cannot accidentally omit validation
             protocol.decode(body, "bob", {"alice"})
 
+    def test_registry_mode_accepts_only_the_authenticated_gateway_principal(self):
+        message = protocol.envelope("alice", "bob", "via HTTP")
+        accepted = protocol.decode(protocol.encode(message), "bob", {"alice"},
+                                   user_id=protocol.HTTP_GATEWAY_USER, gateway_mode=True)
+        self.assertEqual(accepted, message)
+        for user_id in (None, "agent.alice", "service.other"):
+            with self.subTest(user_id=user_id), self.assertRaises(ValueError):
+                protocol.decode(protocol.encode(message), "bob", {"alice"},
+                                user_id=user_id, gateway_mode=True)
+
     def test_rejects_wrong_peer_and_oversize(self):
         msg = protocol.envelope("alice", "bob", "hello")
         with self.assertRaises(ValueError):
@@ -48,18 +58,44 @@ class ProtocolTests(unittest.TestCase):
     def test_tool_registered_and_returns_publish_failure(self):
         registrations = []
         tools.register_tools(types.SimpleNamespace(register_tool=lambda **kw: registrations.append(kw)))
-        self.assertEqual(registrations[0]["name"], "rabbitmq_send")
+        self.assertEqual([entry["name"] for entry in registrations],
+                         ["rabbitmq_send", "rabbitmq_discover_agents"])
         self.assertEqual(registrations[0]["schema"]["parameters"]["required"], ["recipient", "text"])
-        with mock.patch.object(tools.Config, "load", return_value=types.SimpleNamespace(agent="alice", allowed={"bob"})), mock.patch.object(client, "publish_once", side_effect=RuntimeError("secret")):
+        self.assertEqual(registrations[1]["schema"]["parameters"]["properties"], {})
+        with mock.patch.object(tools.Config, "load", return_value=types.SimpleNamespace(
+                url="amqps://agent.alice@broker/hermes", agent="alice", allowed={"bob"}, registry_url=None)), \
+             mock.patch.object(client, "publish_once", side_effect=RuntimeError("secret")):
             result = json.loads(tools.rabbitmq_send({"recipient": "bob", "text": "hi", "wait_seconds": 0}))
         self.assertFalse(result["success"])
         self.assertNotIn("secret", str(result))
 
 
+class RegistryAllowlistTests(unittest.TestCase):
+    def test_dynamic_directory_refreshes_live_consumer_and_reply_router(self):
+        router = tools._ReplyRouter()
+        initial = config.Config("amqps://agent.alice@broker/hermes", "alice", frozenset({"bob"}))
+        consumer = types.SimpleNamespace(config=initial)
+        owner = types.SimpleNamespace(bus_config=initial, consumer=consumer)
+        self.assertTrue(router.attach(initial, owner))
+        self.assertTrue(router.activate(initial, owner))
+
+        refreshed = config.Config("amqps://agent.alice@broker/hermes", "alice",
+                                  frozenset({"bob", "carol"}))
+        self.assertTrue(router.refresh_config(refreshed))
+        key = tools._key(refreshed)
+        self.assertEqual(router.allowed[key], frozenset({"bob", "carol"}))
+        self.assertEqual(owner.bus_config.allowed, frozenset({"bob", "carol"}))
+        self.assertEqual(consumer.config.allowed, frozenset({"bob", "carol"}))
+        router.detach(refreshed, owner)
+
+
 class ConfigTests(unittest.TestCase):
     def load(self, url, agent="alice", allow_insecure=""):
         values = {"RABBITMQ_URL": url, "RABBITMQ_AGENT_ID": agent,
-                  "RABBITMQ_ALLOWED_AGENTS": "bob", "RABBITMQ_ALLOW_INSECURE": allow_insecure}
+                  "RABBITMQ_ALLOWED_AGENTS": "bob", "RABBITMQ_ALLOW_INSECURE": allow_insecure,
+                  "RABBITMQ_REGISTRY_URL": "", "RABBITMQ_REGISTRY_TOKEN": "",
+                  "RABBITMQ_DISPLAY_NAME": "", "RABBITMQ_DESCRIPTION": "",
+                  "RABBITMQ_SERVICES_JSON": ""}
         with mock.patch.object(config, "secret", side_effect=lambda key: values[key]):
             return config.Config.load()
 
@@ -102,6 +138,32 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(kw["body"], protocol.encode(self.msg))
         self.conn.close.assert_called_once_with()
 
+    def test_registry_publish_uses_http_without_forwarding_sender(self):
+        cfg = types.SimpleNamespace(url="amqps://agent.alice@broker/hermes", agent="alice",
+                                    registry_url="https://registry.tailnet", registry_token="per-agent-token")
+        message = protocol.envelope("alice", "bob", "hello")
+        result = {"status": "broker_confirmed", "message_id": message["message_id"],
+                  "correlation_id": message["correlation_id"]}
+        with mock.patch.object(client.registry_client, "send_message", return_value=result) as http_send, \
+             mock.patch.object(client, "publish_once") as direct_publish:
+            published = client.publish_message(cfg, message)
+        http_send.assert_called_once_with(
+            cfg.registry_url, cfg.registry_token, message_id=message["message_id"],
+            recipient="bob", kind="request", text="hello",
+            correlation_id=message["correlation_id"], in_reply_to=None)
+        direct_publish.assert_not_called()
+        self.assertEqual(published, result)
+
+    def test_manual_publish_keeps_unique_amqp_identity(self):
+        cfg = types.SimpleNamespace(url="amqps://agent.alice@broker/hermes", agent="alice",
+                                    registry_url=None, registry_token=None)
+        message = protocol.envelope("alice", "bob", "hello")
+        with mock.patch.object(client, "publish_once") as direct_publish, \
+             mock.patch.object(client.registry_client, "send_message") as http_send:
+            client.publish_message(cfg, message)
+        direct_publish.assert_called_once_with(cfg, message)
+        http_send.assert_not_called()
+
     def test_rejects_sender_or_auth_account_mismatch_before_connection(self):
         with mock.patch.object(client, "_pika", return_value=self.pika), mock.patch.object(client, "_params", return_value=self.params):
             with self.assertRaises(ValueError):
@@ -133,6 +195,21 @@ class ConsumerTests(unittest.TestCase):
                 self.consumer._on_delivery(self.channel, self.method, properties, self.body)
                 self.channel.basic_reject.assert_called_once_with(42, requeue=False)
                 self.loop.call_soon_threadsafe.assert_not_called()
+
+    def test_registered_consumer_accepts_gateway_identity_only(self):
+        cfg = types.SimpleNamespace(agent="bob", allowed={"alice"}, registry_url="https://registry.tailnet")
+        consumer = client.Consumer(cfg, self.loop, self.deliver)
+        properties = types.SimpleNamespace(user_id=protocol.HTTP_GATEWAY_USER)
+        consumer._on_delivery(self.channel, self.method, properties, self.body)
+        self.loop.call_soon_threadsafe.assert_called_once()
+        self.assertEqual(self.loop.call_soon_threadsafe.call_args.args[1]["sender"], "alice")
+
+        self.channel.reset_mock()
+        self.loop.reset_mock()
+        properties = types.SimpleNamespace(user_id="agent.alice")
+        consumer._on_delivery(self.channel, self.method, properties, self.body)
+        self.channel.basic_reject.assert_called_once_with(42, requeue=False)
+        self.loop.call_soon_threadsafe.assert_not_called()
 
     def test_valid_identity_admitted_and_ack_on_completion(self):
         self.consumer._on_delivery(self.channel, self.method, types.SimpleNamespace(user_id="agent.alice"), self.body)

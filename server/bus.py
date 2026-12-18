@@ -17,6 +17,7 @@ VHOST = "hermes"
 MESSAGES = "agents.messages"
 LIFECYCLE = "agents.lifecycle"
 AUDIT = "audit.log"
+HTTP_GATEWAY_USER = "service.http-gateway"
 AGENT = re.compile(r"^[a-z][a-z0-9_-]{0,47}$")
 HOST = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$")
 
@@ -112,7 +113,7 @@ def create_user(api, name, password, permissions):
     api.request('PUT', f'permissions/{segment(VHOST)}/{segment(name)}', permissions)
 
 
-def enroll(api, name, password):
+def enroll(api, name, password, *, allow_direct_publish=True):
     if not AGENT.fullmatch(name) or name == 'audit':
         raise BrokerError("Agent name must match [a-z][a-z0-9_-]{0,47} and must not be 'audit'")
     username, queue, key = 'agent.' + name, 'inbox.' + name, 'agent.' + name
@@ -126,7 +127,50 @@ def enroll(api, name, password):
     ensure_binding(api, MESSAGES, queue, key)
     q = re.escape(queue)
     create_user(api, username, password, {'configure': '^$', 'write': r'^agents\.messages$', 'read': '^' + q + '$'})
+    if not allow_direct_publish:
+        api.request('PUT', f'permissions/{segment(VHOST)}/{segment(username)}',
+                    {'configure': '^$', 'write': '^$', 'read': '^' + q + '$'})
     return username, queue
+
+
+def enroll_message_gateway(api, password):
+    """Create the isolated AMQP identity used by the authenticated HTTP bridge."""
+    create_user(api, HTTP_GATEWAY_USER, password,
+                {'configure': '^$', 'write': '^agents[.]messages$', 'read': '^$'})
+    return HTTP_GATEWAY_USER
+
+
+def verify_message_gateway(api):
+    """Fail closed unless the service account has only message-exchange write access."""
+    username = HTTP_GATEWAY_USER
+    user = api.request('GET', 'users/' + segment(username), missing_ok=True)
+    permissions = api.request('GET', f'permissions/{segment(VHOST)}/{segment(username)}', missing_ok=True)
+    allowed_tags = ('', None, [])
+    if (not isinstance(user, dict) or user.get('tags', '') not in allowed_tags
+            or not isinstance(permissions, dict)
+            or permissions.get('configure') != '^$'
+            or permissions.get('read') != '^$'
+            or permissions.get('write') != '^agents[.]messages$'):
+        raise BrokerError('HTTP message gateway account is missing or has broader-than-required access')
+    return True
+
+
+def lockdown_publisher(api, agent_name):
+    """Revoke direct publishing from one existing participant, preserving inbox access."""
+    if not isinstance(agent_name, str) or not AGENT.fullmatch(agent_name) or agent_name == 'audit':
+        raise BrokerError('Invalid or reserved agent name')
+    username = 'agent.' + agent_name
+    if api.request('GET', 'users/' + segment(username), missing_ok=True) is None:
+        raise BrokerError(f'User {username} does not exist')
+    path = 'permissions/' + segment(VHOST) + '/' + segment(username)
+    permissions = api.request('GET', path, missing_ok=True)
+    if not isinstance(permissions, dict) or any(not isinstance(permissions.get(key), str)
+                                                for key in ('configure', 'write', 'read')):
+        raise BrokerError(f'Permissions for {username} are missing or malformed')
+    if permissions['write'] != '^$':
+        api.request('PUT', path, {'configure': permissions['configure'],
+                                  'write': '^$', 'read': permissions['read']})
+    return username
 
 
 def enroll_auditor(api, password):
@@ -169,8 +213,15 @@ def main():
     e = sub.add_parser('enroll')
     e.add_argument('name')
     e.add_argument('--credential-file', required=True, help='New private file; delivered securely to agent')
+    e.add_argument('--read-only', action='store_true',
+                   help='Do not grant direct AMQP publish permission (use for bootstrap/consumer-only accounts)')
     a = sub.add_parser('enroll-auditor')
     a.add_argument('--credential-file', required=True)
+    g = sub.add_parser('enroll-message-gateway')
+    g.add_argument('--credential-file', required=True,
+                   help='Private mode-0600 file for the server-only HTTP gateway publisher')
+    lock = sub.add_parser('lockdown-publishers')
+    lock.add_argument('agent_ids', nargs='+', help='Existing participant IDs whose direct AMQP publishing must be revoked')
     args = parser.parse_args()
     if not 1 <= args.management_port <= 65535:
         parser.error('invalid management port')
@@ -178,8 +229,9 @@ def main():
         if args.command == 'enroll' and (not AGENT.fullmatch(args.name) or args.name == 'audit'):
             raise BrokerError('Invalid or reserved agent name')
         # Reserve the output file before any broker changes. Never print passwords.
+        credential_commands = {'enroll', 'enroll-auditor', 'enroll-message-gateway'}
         password = None
-        if args.command != 'setup':
+        if args.command in credential_commands:
             password = secrets.token_urlsafe(32)
             save_secret(args.credential_file, password)
         admin_password = read_secret(args.admin_password_file) if args.admin_password_file else getpass.getpass('RabbitMQ administrator password: ')
@@ -188,15 +240,24 @@ def main():
             setup(api)
             print('Topology ready: hermes / agents.messages / agents.lifecycle / audit.log')
         elif args.command == 'enroll':
-            username, queue = enroll(api, args.name, password)
+            username, queue = enroll(api, args.name, password, allow_direct_publish=not args.read_only)
             print(f'Enrolled {username}; inbox {queue}; credential saved in private file')
-        else:
+        elif args.command == 'enroll-auditor':
             enroll_auditor(api, password)
             print('Enrolled agent.audit; credential saved in private file')
+        elif args.command == 'enroll-message-gateway':
+            username = enroll_message_gateway(api, password)
+            print(f'Enrolled {username}; credential saved in private file')
+        elif args.command == 'lockdown-publishers':
+            for agent_name in args.agent_ids:
+                print(f'Direct publishing disabled for {lockdown_publisher(api, agent_name)}')
+
     except (BrokerError, OSError, EOFError, KeyboardInterrupt) as exc:
         print(f'Error: {exc}', file=sys.stderr)
-        if args.command != 'setup':
+        if args.command in ('enroll', 'enroll-auditor', 'enroll-message-gateway'):
             print('A credential file or partial broker resources may remain; review manually before retrying.', file=sys.stderr)
+        elif args.command == 'lockdown-publishers':
+            print('Some account permissions may already have changed; read them back before retrying.', file=sys.stderr)
         return 1
     return 0
 

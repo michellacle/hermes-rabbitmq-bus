@@ -91,7 +91,7 @@ class ReplyTests(unittest.IsolatedAsyncioTestCase):
         self.published = asyncio.Queue()
         def publish(config, data):
             self.loop.call_soon_threadsafe(self.published.put_nowait, data)
-        patch = mock.patch.object(client, "publish_once", side_effect=publish)
+        patch = mock.patch.object(client, "publish_message", side_effect=publish)
         self.publisher = patch.start()
         self.addCleanup(patch.stop)
 
