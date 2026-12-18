@@ -177,6 +177,24 @@ class RegistryHTTPTests(unittest.TestCase):
                 'kind': 'request', 'text': 'hello from Alice',
                 'correlation_id': str(uuid.uuid4())}
 
+    def test_agent_directory_page_lists_only_public_registration_fields(self):
+        registry_token = self.claimed_agent('alice')
+        self.claimed_agent('bob')
+
+        status, _, body = self.request('GET', '/agents')
+
+        self.assertEqual(status, 200)
+        page = body.decode('utf-8')
+        self.assertIn('Agent registrations', page)
+        self.assertIn('alice', page)
+        self.assertIn('bob', page)
+        self.assertIn('Alice Agent', page)
+        self.assertIn('planner', page)
+        self.assertIn('offline', page)
+        self.assertNotIn(registry_token, page)
+        self.assertNotIn(self.bootstrap_password, page)
+        self.assertNotIn('password', page.lower())
+
     def test_message_ingress_derives_sender_and_routes_to_registered_offline_peer(self):
         alice_token = self.claimed_agent('alice')
         self.claimed_agent('bob')

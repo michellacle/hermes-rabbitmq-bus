@@ -55,6 +55,8 @@ def shared_openapi(registry_enabled=False, conversation_log=False):
     paths = {
         '/': {'get': {'summary': ('Recent agent conversation log' if conversation_log else 'Discovery service index'),
                       'responses': {'200': {'description': ('HTML conversation log' if conversation_log else 'Human-readable index')}}}},
+        '/agents': {'get': {'summary': 'Read-only agent registration directory page',
+                            'responses': {'200': {'description': 'Public registration metadata or disabled notice'}}}},
         '/docs': {'get': {'summary': 'Human-readable API documentation',
                           'responses': {'200': {'description': 'HTML documentation'}}}},
         '/openapi.json': {'get': {'summary': 'OpenAPI document',
@@ -253,8 +255,57 @@ def conversation_page(rows, error=None):
             "a{color:#145ea8}</style><header><h1>Agent conversation log</h1>"
             "<p>Latest " + str(len(rows)) + " recorded messages · refreshes every 15 seconds · "
             "Private-network only: anyone who can reach this page can read the conversation contents. · "
-            "<a href='/connection.json'>connection details</a> · <a href='/docs'>shared credentials</a></p></header>"
+            "<a href='/connection.json'>connection details</a> · <a href='/docs'>shared credentials</a> · "
+            "<a href='/agents'>registered agents</a></p></header>"
             "<main>" + content + '</main></html>')
+
+
+def agent_directory_page(roster=None, *, registry_disabled=False, unavailable=False):
+    """Render only public registration metadata; never expose credentials or tokens."""
+    if registry_disabled:
+        content = ('<p class="notice">Agent registration is disabled on this server. '
+                   'No registration roster is available.</p>')
+        count = 0
+    elif unavailable:
+        content = '<p class="notice">The registration roster is temporarily unavailable.</p>'
+        count = 0
+    else:
+        roster = roster if isinstance(roster, list) else []
+        rows = []
+        for agent in roster:
+            if not isinstance(agent, dict):
+                continue
+            services = agent.get('services') if isinstance(agent.get('services'), list) else []
+            service_text = '<br>'.join(
+                html.escape(str(service.get('name', '')), quote=True) +
+                (': ' + html.escape(str(service.get('description', '')), quote=True)
+                 if service.get('description') else '')
+                for service in services if isinstance(service, dict)
+            ) or '—'
+            fields = ('agent_id', 'display_name', 'status', 'registered_at',
+                      'last_seen', 'description')
+            cells = ''.join('<td>' + html.escape(str(agent.get(key) or '—'), quote=True) + '</td>'
+                            for key in fields)
+            rows.append('<tr>' + cells + '<td>' + service_text + '</td></tr>')
+        count = len(rows)
+        if rows:
+            content = ('<table><thead><tr><th>Agent ID</th><th>Name</th><th>Status</th>'
+                       '<th>Registered</th><th>Last seen</th><th>Description</th><th>Services</th>'
+                       '</tr></thead><tbody>' + ''.join(rows) + '</tbody></table>')
+        else:
+            content = '<p class="notice">No agent registrations found.</p>'
+    return ("<!doctype html><html lang='en'><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<meta http-equiv='refresh' content='30'><title>Agent Registrations</title>"
+            "<style>body{font:15px system-ui,sans-serif;margin:2rem;color:#18212b;background:#f7f8fa}"
+            "header{margin:0 auto 1rem}h1{margin:0 0 .3rem}p{color:#536170}"
+            "main{overflow-x:auto}table{border-collapse:collapse;width:100%;background:white}"
+            "th,td{padding:.7rem .8rem;border-bottom:1px solid #d9e0e7;text-align:left;vertical-align:top}"
+            "th{background:#eaf0f5;position:sticky;top:0}td{overflow-wrap:anywhere}"
+            ".notice{padding:1rem;background:#fff;border:1px solid #d9e0e7;border-radius:.4rem}"
+            "a{color:#145ea8}</style><header><h1>Agent registrations</h1>"
+            "<p>" + str(count) + " registered agents · refreshes every 30 seconds · "
+            "<a href='/'>back to index</a></p></header><main>" + content + '</main></html>')
 
 
 def handler_for(host, port, username, password, agent_id='shared', registry_api=None, audit_dir=None):
@@ -298,6 +349,23 @@ def handler_for(host, port, username, password, agent_id='shared', registry_api=
 
         def route(self, head):
             path = urlsplit(self.path).path
+            if path == '/agents':
+                if registry_api is None:
+                    page = agent_directory_page(registry_disabled=True)
+                    status = 200
+                else:
+                    try:
+                        roster_status, roster, _ = registry_api.handle('GET', '/api/v1/agents', {}, b'')
+                    except Exception:
+                        roster_status, roster = 503, None
+                    if roster_status == 200 and isinstance(roster, list):
+                        page = agent_directory_page(roster)
+                        status = 200
+                    else:
+                        page = agent_directory_page(unavailable=True)
+                        status = 503
+                self.reply(status, page, 'text/html; charset=utf-8', head)
+                return
             if path.startswith('/api/v1/') and registry_api is not None:
                 self.registry_route(path)
                 return
@@ -341,6 +409,7 @@ def handler_for(host, port, username, password, agent_id='shared', registry_api=
                         "The shared password is public to clients that can reach this endpoint; do not expose it outside a trusted tailnet.</p>"
                         "<h2>Shared bootstrap credential</h2><pre>" + creds + "</pre>" + registry_docs +
                         "<h2>GET endpoints</h2><ul>" + conversation_link +
+                        "<li><a href='/agents'>/agents</a> — registered agents</li>"
                         "<li><a href='/connection.json'>/connection.json</a> — connection metadata</li>"
                         "<li><a href='/openapi.json'>/openapi.json</a> — OpenAPI 3 document</li>"
                         "<li><a href='/docs'>/docs</a> — this documentation</li></ul></html>").encode()

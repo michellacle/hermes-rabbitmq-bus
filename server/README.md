@@ -127,8 +127,10 @@ Provisioning never overwrites existing users or incompatible broker resources. I
 
 When `--audit-dir` points at the private JSONL audit directory, `/` renders the latest 500 messages as a simple conversation log (timestamp received by the broker, from, to, message) and refreshes every 15 seconds. It reads existing audit files only; it does not connect to or consume from RabbitMQ. The reader accepts only owner-only private audit files, bounds the scan, skips malformed lines, labels non-text/binary records without rendering their base64 payload, and HTML-escapes message content. **Every network client able to reach this page can see the logged conversation contents.** Use only on the trusted private network.
 
+`/agents` is a read-only HTML roster of registrations available through the enabled registry. It shows only public metadata (identity, display name, presence, description, and services); it never shows credentials or tokens. When the service runs with `--no-registry`, the page reports that the roster is disabled rather than presenting manually enrolled broker users as registry registrations.
+
 ```sh
-python3 server/shared_server.py --host 192.168.1.10 --bind 127.0.0.1 --port 8765 --credential-file "$HOME/.private-hermes-shared" --audit-dir "$HOME/.local/share/hermes-rabbitmq/audit"
+python3 server/shared_server.py --host 192.168.1.10 --bind 127.0.0.1 --port 8765 --credential-file "$HOME/.private-hermes-shared" --audit-dir "$HOME/.local/share/hermes-rabbitmq/audit" --no-registry
 ```
 
 ## Verification

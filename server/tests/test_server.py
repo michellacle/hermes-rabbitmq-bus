@@ -339,7 +339,18 @@ class SharedDiscoveryTests(unittest.TestCase):
         self.assertEqual(status, 200)
         spec = json.loads(body)
         self.assertEqual(spec['openapi'], '3.0.3')
-        self.assertEqual(set(spec['paths']), {'/', '/docs', '/openapi.json', '/connection.json'})
+        self.assertEqual(set(spec['paths']), {'/', '/docs', '/openapi.json', '/connection.json', '/agents'})
+
+    def test_agents_page_explains_registry_disabled_without_leaking_credentials(self):
+        status, _, body = self.request('GET', '/agents')
+        self.assertEqual(status, 200)
+        page = body.decode()
+        self.assertIn('Agent registrations', page)
+        self.assertIn('disabled', page.lower())
+        self.assertNotIn('shared-test-pw', page)
+        status, _, body = self.request('GET', '/')
+        self.assertEqual(status, 200)
+        self.assertIn(b"href='/agents'", body)
 
     def test_head_and_no_mutating_methods(self):
         status, _, body = self.request('HEAD', '/connection.json')
@@ -421,6 +432,7 @@ class ConversationLogTests(unittest.TestCase):
         self.assertIn('From', page)
         self.assertIn('To', page)
         self.assertIn('Message', page)
+        self.assertIn("href='/agents'", page)
         self.assertIn('alice', page)
         self.assertIn('bob', page)
         self.assertIn('Hi &lt;script&gt;alert(1)&lt;/script&gt;', page)
