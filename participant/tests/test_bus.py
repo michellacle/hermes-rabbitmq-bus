@@ -48,18 +48,44 @@ class ProtocolTests(unittest.TestCase):
     def test_tool_registered_and_returns_publish_failure(self):
         registrations = []
         tools.register_tools(types.SimpleNamespace(register_tool=lambda **kw: registrations.append(kw)))
-        self.assertEqual(registrations[0]["name"], "rabbitmq_send")
+        self.assertEqual([entry["name"] for entry in registrations],
+                         ["rabbitmq_send", "rabbitmq_discover_agents"])
         self.assertEqual(registrations[0]["schema"]["parameters"]["required"], ["recipient", "text"])
-        with mock.patch.object(tools.Config, "load", return_value=types.SimpleNamespace(agent="alice", allowed={"bob"})), mock.patch.object(client, "publish_once", side_effect=RuntimeError("secret")):
+        self.assertEqual(registrations[1]["schema"]["parameters"]["properties"], {})
+        with mock.patch.object(tools.Config, "load", return_value=types.SimpleNamespace(
+                url="amqps://agent.alice@broker/hermes", agent="alice", allowed={"bob"}, registry_url=None)), \
+             mock.patch.object(client, "publish_once", side_effect=RuntimeError("secret")):
             result = json.loads(tools.rabbitmq_send({"recipient": "bob", "text": "hi", "wait_seconds": 0}))
         self.assertFalse(result["success"])
         self.assertNotIn("secret", str(result))
 
 
+class RegistryAllowlistTests(unittest.TestCase):
+    def test_dynamic_directory_refreshes_live_consumer_and_reply_router(self):
+        router = tools._ReplyRouter()
+        initial = config.Config("amqps://agent.alice@broker/hermes", "alice", frozenset({"bob"}))
+        consumer = types.SimpleNamespace(config=initial)
+        owner = types.SimpleNamespace(bus_config=initial, consumer=consumer)
+        self.assertTrue(router.attach(initial, owner))
+        self.assertTrue(router.activate(initial, owner))
+
+        refreshed = config.Config("amqps://agent.alice@broker/hermes", "alice",
+                                  frozenset({"bob", "carol"}))
+        self.assertTrue(router.refresh_config(refreshed))
+        key = tools._key(refreshed)
+        self.assertEqual(router.allowed[key], frozenset({"bob", "carol"}))
+        self.assertEqual(owner.bus_config.allowed, frozenset({"bob", "carol"}))
+        self.assertEqual(consumer.config.allowed, frozenset({"bob", "carol"}))
+        router.detach(refreshed, owner)
+
+
 class ConfigTests(unittest.TestCase):
     def load(self, url, agent="alice", allow_insecure=""):
         values = {"RABBITMQ_URL": url, "RABBITMQ_AGENT_ID": agent,
-                  "RABBITMQ_ALLOWED_AGENTS": "bob", "RABBITMQ_ALLOW_INSECURE": allow_insecure}
+                  "RABBITMQ_ALLOWED_AGENTS": "bob", "RABBITMQ_ALLOW_INSECURE": allow_insecure,
+                  "RABBITMQ_REGISTRY_URL": "", "RABBITMQ_REGISTRY_TOKEN": "",
+                  "RABBITMQ_DISPLAY_NAME": "", "RABBITMQ_DESCRIPTION": "",
+                  "RABBITMQ_SERVICES_JSON": ""}
         with mock.patch.object(config, "secret", side_effect=lambda key: values[key]):
             return config.Config.load()
 

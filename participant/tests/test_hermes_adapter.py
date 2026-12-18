@@ -76,6 +76,58 @@ class HermesAdapterTests(unittest.IsolatedAsyncioTestCase):
         inspect.signature(PluginContext.register_platform).bind(None, **captured[0])
         self.assertEqual(captured[0]["name"], "rabbitmq_bus")
 
+    async def test_registry_presence_precedes_consumer_and_heartbeats_cancel(self):
+        loop = asyncio.get_running_loop()
+        heartbeat_seen = asyncio.Event()
+        order = []
+
+        class FakeConsumer:
+            def start(self):
+                order.append("consumer-start")
+                return True
+
+            def stop(self):
+                order.append("consumer-stop")
+
+        self.bus.bus_config = types.SimpleNamespace(
+            agent="alice", allowed={"bob"}, url="redacted", registry_url="https://registry.tailnet",
+            registry_token="registry-token", display_name="Alice", description="analysis",
+            services=({"name": "research", "description": "Research"},))
+
+        def presence(*args):
+            order.append("presence")
+            if order.count("presence") >= 2:
+                loop.call_soon_threadsafe(heartbeat_seen.set)
+
+        with mock.patch.object(adapter._router, "attach", return_value=True), \
+             mock.patch.object(adapter._router, "activate", return_value=True), \
+             mock.patch.object(adapter._router, "deactivate"), \
+             mock.patch.object(adapter._router, "detach"), \
+             mock.patch.object(adapter, "PRESENCE_INTERVAL", 0.01), \
+             mock.patch.object(adapter, "update_presence", side_effect=presence), \
+             mock.patch.object(adapter, "Consumer", side_effect=lambda *a, **kw: FakeConsumer()):
+            self.assertTrue(await self.bus.connect())
+            self.assertEqual(order[:2], ["presence", "consumer-start"])
+            heartbeat = self.bus._presence_task
+            self.assertIsNotNone(heartbeat)
+            await asyncio.wait_for(heartbeat_seen.wait(), 1)
+            await self.bus.disconnect()
+            self.assertTrue(heartbeat.done())
+            self.assertEqual(order[-1], "consumer-stop")
+
+    async def test_initial_presence_failure_fails_closed(self):
+        self.bus.bus_config = types.SimpleNamespace(
+            agent="alice", allowed={"bob"}, url="redacted", registry_url="https://registry.tailnet",
+            registry_token="registry-token", display_name="Alice", description="analysis",
+            services=({"name": "research", "description": "Research"},))
+        with mock.patch.object(adapter._router, "attach", return_value=True), \
+             mock.patch.object(adapter._router, "detach") as detach, \
+             mock.patch.object(adapter, "update_presence", side_effect=RuntimeError("private value")), \
+             mock.patch.object(adapter, "Consumer") as consumer:
+            self.assertFalse(await self.bus.connect())
+        consumer.assert_not_called()
+        detach.assert_called_once_with(self.bus.bus_config, self.bus)
+
 
 if __name__ == "__main__":
     unittest.main()

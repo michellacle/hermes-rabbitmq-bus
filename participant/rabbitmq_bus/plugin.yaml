@@ -2,10 +2,11 @@ name: rabbitmq_bus-platform
 label: RabbitMQ Bus
 kind: platform
 version: 0.1.0
-description: Asynchronous Hermes-to-Hermes messaging via RabbitMQ.
+description: Asynchronous Hermes-to-Hermes messaging via RabbitMQ, with optional registry presence and service discovery.
 license: MIT
 provides_tools:
   - rabbitmq_send
+  - rabbitmq_discover_agents
 python_dependencies:
   - "pika>=1.3,<2"
 requires_env:
@@ -16,5 +17,30 @@ requires_env:
     description: This participant's unique agent ID.
     password: false
   - name: RABBITMQ_ALLOWED_AGENTS
-    description: Comma-separated IDs allowed to send this participant messages.
+    description: Static comma-separated sender allowlist for manual mode; registry mode refreshes it from the live agent directory.
     password: false
+    required: false
+  - name: RABBITMQ_ALLOW_INSECURE
+    description: Explicit opt-in for a plain amqp:// connection on a trusted private network.
+    password: false
+    required: false
+  - name: RABBITMQ_REGISTRY_URL
+    description: Optional registration/service registry base URL (private tailnet endpoint).
+    password: false
+    required: false
+  - name: RABBITMQ_REGISTRY_TOKEN
+    description: Optional per-agent bearer token for registry presence updates.
+    password: true
+    required: false
+  - name: RABBITMQ_DISPLAY_NAME
+    description: Optional registry display name; defaults to RABBITMQ_AGENT_ID.
+    password: false
+    required: false
+  - name: RABBITMQ_DESCRIPTION
+    description: Optional registry description.
+    password: false
+    required: false
+  - name: RABBITMQ_SERVICES_JSON
+    description: Optional JSON array of advertised service records (name, description, optional version).
+    password: false
+    required: false
