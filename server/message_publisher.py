@@ -9,7 +9,7 @@ MAX_MESSAGE_BYTES = 256 * 1024
 
 
 class MessagePublishError(RuntimeError):
-    """A publish did not receive broker confirmation or was unroutable."""
+    """A local serialization or size check prevents publishing the message."""
 
 
 class PikaMessagePublisher:
@@ -52,7 +52,7 @@ class PikaMessagePublisher:
         try:
             channel = connection.channel()
             channel.confirm_delivery()
-            confirmed = channel.basic_publish(
+            channel.basic_publish(
                 exchange=bus.MESSAGES,
                 routing_key="agent." + message["recipient"],
                 body=body,
@@ -67,8 +67,8 @@ class PikaMessagePublisher:
                     user_id=bus.HTTP_GATEWAY_USER,
                 ),
             )
-            if confirmed is not True:
-                raise MessagePublishError("RabbitMQ did not confirm the message")
+            # Pika's BlockingChannel.basic_publish returns None on success;
+            # NackError and UnroutableError are raised when confirmation fails.
             return True
         finally:
             if connection.is_open:

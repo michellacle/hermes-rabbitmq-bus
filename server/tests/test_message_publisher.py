@@ -12,7 +12,7 @@ import message_publisher
 class MessagePublisherTests(unittest.TestCase):
     def setUp(self):
         self.channel = mock.Mock()
-        self.channel.basic_publish.return_value = True
+        self.channel.basic_publish.return_value = None
         self.connection = mock.Mock(is_open=True)
         self.connection.channel.return_value = self.channel
         self.params = types.SimpleNamespace()
@@ -49,11 +49,14 @@ class MessagePublisherTests(unittest.TestCase):
         self.assertEqual(publish['properties'].delivery_mode, 2)
         self.connection.close.assert_called_once_with()
 
-    def test_unconfirmed_publish_fails_and_closes_connection(self):
-        self.channel.basic_publish.return_value = False
+    def test_broker_nack_fails_and_closes_connection(self):
+        class NackError(Exception):
+            pass
+
+        self.channel.basic_publish.side_effect = NackError('broker rejected publish')
         with mock.patch.object(message_publisher.PikaMessagePublisher, '_pika', return_value=self.pika):
             publisher = message_publisher.PikaMessagePublisher('gateway-secret')
-            with self.assertRaises(message_publisher.MessagePublishError):
+            with self.assertRaises(NackError):
                 publisher.publish(self.message)
 
         self.connection.close.assert_called_once_with()
