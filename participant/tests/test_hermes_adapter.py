@@ -23,7 +23,10 @@ except ImportError:
 class HermesAdapterTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         from gateway.platform_registry import PlatformEntry, platform_registry
-        platform_registry.register(PlatformEntry(name="rabbitmq_bus", label="RabbitMQ Bus", adapter_factory=adapter.RabbitMQAdapter, check_fn=lambda: True))
+        metadata = {}
+        adapter.register(types.SimpleNamespace(register_platform=lambda **kw: metadata.update(kw)))
+        self.platform_entry = PlatformEntry(**metadata)
+        platform_registry.register(self.platform_entry)
         self.addCleanup(platform_registry.unregister, "rabbitmq_bus")
         cfg = types.SimpleNamespace(agent="bob", allowed={"alice"}, url="redacted")
         with mock.patch.object(adapter.Config, "load", return_value=cfg):
@@ -76,6 +79,111 @@ class HermesAdapterTests(unittest.IsolatedAsyncioTestCase):
         inspect.signature(PluginContext.register_platform).bind(None, **captured[0])
         self.assertEqual(captured[0]["name"], "rabbitmq_bus")
 
+    def _gateway_authz_harness(self):
+        from gateway.authz_mixin import GatewayAuthorizationMixin
+
+        class AuthzHarness(GatewayAuthorizationMixin):
+            def __init__(self, adapter):
+                self.adapters = {adapter.platform: adapter}
+                self.config = types.SimpleNamespace(platforms={})
+                self.pairing_store = None
+                self.pairing_stores = {}
+
+            def _adapter_profile_for_source(self, source):
+                return None
+
+            def _chat_scoped_grant(self, source, adapter_profile, is_group, allow_adapter_delegation):
+                return False
+
+        return AuthzHarness(self.bus)
+
+    def test_registry_mode_authorizes_current_roster_peer_through_gateway(self):
+        self.bus.bus_config = types.SimpleNamespace(
+            agent="compute-department", allowed={"super-intelligence-dev"}, url="redacted",
+            registry_url="https://registry.tailnet", registry_token="test-only",
+            display_name="Compute Department", description="", services=(),
+        )
+        source = self.bus.build_source(
+            chat_id="super-intelligence-dev", chat_name="super-intelligence-dev", chat_type="dm",
+            user_id="super-intelligence-dev", user_name="super-intelligence-dev",
+        )
+        runner = self._gateway_authz_harness()
+        self.assertFalse(self.platform_entry.allowed_users_env)
+        with mock.patch("gateway.authz_mixin._registry_entry", return_value=self.platform_entry), \
+             mock.patch("gateway.authz_mixin._auth_env",
+                        side_effect=lambda name: "hermes" if name == "RABBITMQ_ALLOWED_AGENTS" else ""):
+            self.assertTrue(runner._is_user_authorized(source))
+
+    def test_registry_mode_denies_peer_missing_from_live_roster(self):
+        self.bus.bus_config = types.SimpleNamespace(
+            agent="compute-department", allowed={"super-intelligence-dev"}, url="redacted",
+            registry_url="https://registry.tailnet", registry_token="test-only",
+            display_name="Compute Department", description="", services=(),
+        )
+        source = self.bus.build_source(
+            chat_id="unregistered-peer", chat_name="unregistered-peer", chat_type="dm",
+            user_id="unregistered-peer", user_name="unregistered-peer",
+        )
+        runner = self._gateway_authz_harness()
+        with mock.patch("gateway.authz_mixin._registry_entry", return_value=self.platform_entry), \
+             mock.patch("gateway.authz_mixin._auth_env",
+                        side_effect=lambda name: "hermes" if name == "RABBITMQ_ALLOWED_AGENTS" else ""):
+            self.assertFalse(runner._is_user_authorized(source))
+
+    def test_manual_mode_uses_static_configured_allowlist_for_gateway_authz(self):
+        self.bus.bus_config = types.SimpleNamespace(
+            agent="compute-department", allowed={"manual-peer"}, url="redacted",
+            registry_url=None, registry_token=None,
+            display_name="Compute Department", description="", services=(),
+        )
+        allowed = self.bus.build_source(
+            chat_id="manual-peer", chat_name="manual-peer", chat_type="dm",
+            user_id="manual-peer", user_name="manual-peer",
+        )
+        denied = self.bus.build_source(
+            chat_id="not-listed", chat_name="not-listed", chat_type="dm",
+            user_id="not-listed", user_name="not-listed",
+        )
+        runner = self._gateway_authz_harness()
+        self.assertFalse(self.bus.bus_config.registry_url)
+        with mock.patch("gateway.authz_mixin._registry_entry", return_value=self.platform_entry), \
+             mock.patch("gateway.authz_mixin._auth_env",
+                        side_effect=lambda name: "manual-peer" if name == "RABBITMQ_ALLOWED_AGENTS" else ""):
+            self.assertTrue(runner._is_user_authorized(allowed))
+            self.assertFalse(runner._is_user_authorized(denied))
+
+    async def test_gateway_authz_tracks_registry_refresh(self):
+        old_config = types.SimpleNamespace(
+            agent="compute-department", allowed={"old-peer"}, url="redacted",
+            registry_url="https://registry.tailnet", registry_token="test-only",
+            display_name="Compute Department", description="", services=(),
+        )
+        refreshed_config = types.SimpleNamespace(
+            agent="compute-department", allowed={"super-intelligence-dev"}, url="redacted",
+            registry_url="https://registry.tailnet", registry_token="test-only",
+            display_name="Compute Department", description="", services=(),
+        )
+        self.bus.bus_config = old_config
+        source = self.bus.build_source(
+            chat_id="super-intelligence-dev", chat_name="super-intelligence-dev", chat_type="dm",
+            user_id="super-intelligence-dev", user_name="super-intelligence-dev",
+        )
+        runner = self._gateway_authz_harness()
+
+        def refresh(config):
+            self.bus.bus_config = config
+            return True
+
+        with mock.patch("gateway.authz_mixin._registry_entry", return_value=self.platform_entry), \
+             mock.patch("gateway.authz_mixin._auth_env",
+                        side_effect=lambda name: "hermes" if name == "RABBITMQ_ALLOWED_AGENTS" else ""):
+            self.assertFalse(runner._is_user_authorized(source))
+            with mock.patch.object(adapter, "update_presence"), \
+                 mock.patch.object(adapter.Config, "load", return_value=refreshed_config), \
+                 mock.patch.object(adapter._router, "refresh_config", side_effect=refresh):
+                await self.bus._send_presence()
+            self.assertTrue(runner._is_user_authorized(source))
+
     async def test_registry_presence_precedes_consumer_and_heartbeats_cancel(self):
         loop = asyncio.get_running_loop()
         heartbeat_seen = asyncio.Event()
@@ -105,6 +213,7 @@ class HermesAdapterTests(unittest.IsolatedAsyncioTestCase):
              mock.patch.object(adapter._router, "detach"), \
              mock.patch.object(adapter, "PRESENCE_INTERVAL", 0.01), \
              mock.patch.object(adapter, "update_presence", side_effect=presence), \
+             mock.patch.object(adapter.Config, "load", return_value=self.bus.bus_config), \
              mock.patch.object(adapter, "Consumer", side_effect=lambda *a, **kw: FakeConsumer()):
             self.assertTrue(await self.bus.connect())
             self.assertEqual(order[:2], ["presence", "consumer-start"])

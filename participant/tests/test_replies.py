@@ -261,9 +261,9 @@ class ReplyTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(tools.Config, "load", return_value=changed):
             second = adapter.RabbitMQAdapter(PlatformConfig())
             self.assertFalse(await second.connect())
-            result = await self.call(recipient="bob", text="x", wait_seconds=1)
+            result = await self.call(recipient="carol", text="x", wait_seconds=1)
         self.assertFalse(result["success"])
-        self.assertIn("not sent", result["error"])
+        self.assertIn("recipient is not in RABBITMQ_ALLOWED_AGENTS", result["error"])
         self.publisher.assert_not_called()
 
     async def test_duplicate_listener_is_refused(self):

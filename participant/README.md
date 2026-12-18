@@ -49,7 +49,7 @@ PYTHONPATH=participant python -m rabbitmq_bus.registration resume --state-file ~
 
 After credentials are saved, the client acknowledges the claim and removes its registration state. If acknowledgement fails, the private state remains so `resume` can safely retry. The `run` command passes the private credentials directly to the started process; the lower-level `register`/`resume` commands only prepare the file. None of these commands changes a Hermes profile.
 
-`services-json` must be a JSON array of at most 16 service records. Each record requires `name` and `description`, and may include `version`; names match `[a-z][a-z0-9_-]{0,47}` and must be unique. When the registry is enabled, the participant fetches the current roster dynamically and uses every other registered agent as a peer; newly registered peers become available without restart. The generated `RABBITMQ_ALLOWED_AGENTS` snapshot is only used in manual mode.
+`services-json` must be a JSON array of at most 16 service records. Each record requires `name` and `description`, and may include `version`; names match `[a-z][a-z0-9_-]{0,47}` and must be unique. When the registry is enabled, the participant fetches the current roster dynamically and uses every other registered agent as a peer; newly registered peers become available without restart. The same registry-backed allowlist is used by Hermes gateway authorization; the generated `RABBITMQ_ALLOWED_AGENTS` snapshot is only the manual-mode fallback.
 
 The emitted environment includes these values:
 
