@@ -252,10 +252,92 @@ class RegistryHTTPTests(unittest.TestCase):
         self.management.bindings[binding] = [{'routing_key': 'agent.bob', 'arguments': {}}]
 
         self.publisher.error = RuntimeError('private gateway password')
-        failed = self.request('POST', '/api/v1/messages', payload,
-                              headers=self.bearer_header(alice_token))
+        with self.assertLogs('registry', level='WARNING'):
+            with self.assertLogs('shared_server', level='INFO'):
+                failed = self.request('POST', '/api/v1/messages', payload,
+                                      headers=self.bearer_header(alice_token))
         self.assertEqual(failed[0], 503)
         self.assertNotIn('private gateway password', failed[2].decode())
+
+    def test_message_publish_logs_broker_confirmation_without_body_or_credentials(self):
+        alice_token = self.claimed_agent('alice')
+        self.claimed_agent('bob')
+        payload = self.send_payload()
+        payload['text'] = 'private message text that must not be logged'
+
+        with self.assertLogs('registry', level='INFO') as captured:
+            response = self.request('POST', '/api/v1/messages', payload,
+                                    headers=self.bearer_header(alice_token))
+
+        self.assertEqual(response[0], 202)
+        events = [json.loads(record.getMessage()) for record in captured.records]
+        event = next(item for item in events if item.get('event') == 'message_publish')
+        self.assertEqual(event['outcome'], 'broker_confirmed')
+        self.assertEqual(event['http_status'], 202)
+        self.assertEqual(event['message_id'], payload['message_id'])
+        self.assertEqual(event['correlation_id'], payload['correlation_id'])
+        self.assertEqual((event['sender'], event['recipient'], event['kind']),
+                         ('alice', 'bob', 'request'))
+        rendered = '\\n'.join(record.getMessage() for record in captured.records)
+        self.assertNotIn(payload['text'], rendered)
+        self.assertNotIn(alice_token, rendered)
+        self.assertNotIn(self.bootstrap_password, rendered)
+
+    def test_message_publish_logs_unknown_outcome_without_exception_details(self):
+        alice_token = self.claimed_agent('alice')
+        self.claimed_agent('bob')
+        payload = self.send_payload()
+        payload['text'] = 'private request body'
+        self.publisher.error = RuntimeError('private gateway password must not be logged')
+
+        with self.assertLogs('registry', level='WARNING') as publish_logs:
+            with self.assertLogs('shared_server', level='INFO') as http_logs:
+                response = self.request('POST', '/api/v1/messages', payload,
+                                        headers=self.bearer_header(alice_token))
+
+        self.assertEqual(response[0], 503)
+        publish_event = next(json.loads(record.getMessage()) for record in publish_logs.records
+                             if json.loads(record.getMessage()).get('event') == 'message_publish')
+        self.assertEqual(publish_event['outcome'], 'unknown')
+        self.assertEqual(publish_event['http_status'], 503)
+        self.assertEqual(publish_event['error_type'], 'RuntimeError')
+        http_event = next(json.loads(record.getMessage()) for record in http_logs.records
+                          if json.loads(record.getMessage()).get('event') == 'http_message_response')
+        self.assertEqual(http_event['http_status'], 503)
+        self.assertEqual(http_event['response_write'], 'completed')
+        rendered = '\\n'.join(record.getMessage() for record in
+                               [*publish_logs.records, *http_logs.records])
+        for secret in (payload['text'], alice_token, self.bootstrap_password,
+                       'private gateway password must not be logged'):
+            self.assertNotIn(secret, rendered)
+
+    def test_http_message_log_records_status_and_safe_identifiers(self):
+        alice_token = self.claimed_agent('alice')
+        self.claimed_agent('bob')
+        payload = self.send_payload()
+        payload['text'] = 'message body omitted from access log'
+
+        with self.assertLogs('shared_server', level='INFO') as captured:
+            response = self.request('POST', '/api/v1/messages', payload,
+                                    headers=self.bearer_header(alice_token))
+
+        self.assertEqual(response[0], 202)
+        request_event = next(json.loads(record.getMessage()) for record in captured.records
+                             if json.loads(record.getMessage()).get('event') == 'http_message_request')
+        self.assertEqual(request_event['message_id'], payload['message_id'])
+        self.assertEqual(request_event['correlation_id'], payload['correlation_id'])
+        self.assertEqual((request_event['recipient'], request_event['kind']), ('bob', 'request'))
+        event = next(json.loads(record.getMessage()) for record in captured.records
+                     if json.loads(record.getMessage()).get('event') == 'http_message_response')
+        self.assertEqual(event['http_status'], 202)
+        self.assertEqual(event['response_write'], 'completed')
+        self.assertEqual(event['message_id'], payload['message_id'])
+        self.assertEqual(event['correlation_id'], payload['correlation_id'])
+        self.assertEqual((event['recipient'], event['kind']), ('bob', 'request'))
+        rendered = '\\n'.join(record.getMessage() for record in captured.records)
+        self.assertNotIn(payload['text'], rendered)
+        self.assertNotIn(alice_token, rendered)
+        self.assertNotIn(self.bootstrap_password, rendered)
 
     def test_message_route_is_in_openapi_and_non_post_is_refused(self):
         document = json.loads(self.request('GET', '/openapi.json')[2])

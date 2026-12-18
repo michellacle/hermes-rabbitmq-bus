@@ -8,6 +8,7 @@ import fcntl
 import hashlib
 import hmac
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -34,6 +35,28 @@ MAX_PENDING = 128
 PENDING_TTL_SECONDS = 7 * 24 * 60 * 60
 PRESENCE_ONLINE_SECONDS = 120
 RESERVED_AGENT_IDS = {'audit', 'shared'}
+LOG = logging.getLogger(__name__)
+
+
+def _log_message_publish(message, outcome, http_status, started, error_type=None):
+    """Log safe publish metadata only; message text and credentials stay private."""
+    event = {
+        'event': 'message_publish',
+        'outcome': outcome,
+        'http_status': http_status,
+        'message_id': message['message_id'],
+        'correlation_id': message['correlation_id'],
+        'sender': message['sender'],
+        'recipient': message['recipient'],
+        'kind': message['kind'],
+        'duration_ms': round((time.monotonic() - started) * 1000, 3),
+    }
+    if message.get('in_reply_to') is not None:
+        event['in_reply_to'] = message['in_reply_to']
+    if error_type is not None:
+        event['error_type'] = error_type
+    level = logging.INFO if outcome == 'broker_confirmed' else logging.WARNING
+    LOG.log(level, json.dumps(event, sort_keys=True, separators=(',', ':')))
 
 
 class RegistryError(Exception):
@@ -708,12 +731,18 @@ class RegistryAPI:
                              allow_nan=False).encode('utf-8')
         if len(encoded) > MAX_MESSAGE_BYTES:
             return self._response(413, {'error': 'Message too large'})
+        publish_started = time.monotonic()
         try:
             confirmed = self.message_publisher.publish(message)
-        except Exception:
+        except Exception as error:
+            _log_message_publish(message, 'unknown', 503, publish_started,
+                                 type(error).__name__)
             return self._response(503, {'error': 'Message publish failed or outcome unknown'})
         if confirmed is False:
+            _log_message_publish(message, 'unknown', 503, publish_started,
+                                 'NoBrokerConfirmation')
             return self._response(503, {'error': 'Message publish failed or outcome unknown'})
+        _log_message_publish(message, 'broker_confirmed', 202, publish_started)
         return self._response(202, {'status': 'broker_confirmed',
                                     'message_id': message_id,
                                     'correlation_id': correlation_id})

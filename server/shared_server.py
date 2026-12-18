@@ -4,10 +4,12 @@ import argparse
 import html
 import ipaddress
 import json
+import logging
 import os
 import re
 import stat
 import sys
+import time
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -15,8 +17,65 @@ from urllib.parse import urlsplit
 
 import bus
 from discovery import metadata as base_metadata
-from registry import DEFAULT_STATE_FILE, MAX_BODY_BYTES, MAX_MESSAGE_REQUEST_BYTES, RegistryAPI, StateError
+from registry import (AGENT_ID, DEFAULT_STATE_FILE, MAX_BODY_BYTES, MAX_MESSAGE_REQUEST_BYTES,
+                      MESSAGE_ID, MESSAGE_TOKEN, RegistryAPI, StateError)
 from message_publisher import PikaMessagePublisher
+
+
+LOG = logging.getLogger(__name__)
+
+
+def _safe_message_log_fields(body):
+    """Extract only validated message identifiers and routing metadata for logs."""
+    try:
+        payload = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    fields = {}
+    message_id = payload.get('message_id')
+    if isinstance(message_id, str) and MESSAGE_ID.fullmatch(message_id):
+        fields['message_id'] = message_id
+    correlation_id = payload.get('correlation_id')
+    if isinstance(correlation_id, str) and MESSAGE_TOKEN.fullmatch(correlation_id):
+        fields['correlation_id'] = correlation_id
+    in_reply_to = payload.get('in_reply_to')
+    if isinstance(in_reply_to, str) and MESSAGE_TOKEN.fullmatch(in_reply_to):
+        fields['in_reply_to'] = in_reply_to
+    recipient = payload.get('recipient')
+    if isinstance(recipient, str) and AGENT_ID.fullmatch(recipient):
+        fields['recipient'] = recipient
+    kind = payload.get('kind')
+    if kind in ('request', 'response'):
+        fields['kind'] = kind
+    return fields
+
+
+def _log_http_message_request(fields):
+    event = {
+        'event': 'http_message_request',
+        'method': 'POST',
+        'path': '/api/v1/messages',
+        **fields,
+    }
+    LOG.info(json.dumps(event, sort_keys=True, separators=(',', ':')))
+
+
+def _log_http_message_response(status, response_write, started, fields, error_type=None):
+    event = {
+        'event': 'http_message_response',
+        'method': 'POST',
+        'path': '/api/v1/messages',
+        'http_status': status,
+        'response_write': response_write,
+        'duration_ms': round((time.monotonic() - started) * 1000, 3),
+        **fields,
+    }
+    if error_type is not None:
+        event['error_type'] = error_type
+    level = logging.WARNING if status >= 500 or response_write != 'completed' else logging.INFO
+    LOG.log(level, json.dumps(event, sort_keys=True, separators=(',', ':')))
 
 
 def shared_metadata(host, port, username, password, agent_id='shared', registry_enabled=False):
@@ -424,6 +483,10 @@ def handler_for(host, port, username, password, agent_id='shared', registry_api=
 
         def registry_route(self, path):
             body = b''
+            is_message_request = self.command == 'POST' and path == '/api/v1/messages'
+            request_started = time.monotonic() if is_message_request else None
+            message_log_fields = {}
+            handler_error_type = None
             if self.command in ('POST', 'PUT', 'PATCH'):
                 encodings = self.headers.get_all('Transfer-Encoding', [])
                 lengths = self.headers.get_all('Content-Length', [])
@@ -450,17 +513,33 @@ def handler_for(host, port, username, password, agent_id='shared', registry_api=
                     self.close_connection = True
                     self.reply(400, json.dumps({'error': 'Incomplete request body'}), 'application/json')
                     return
+            if is_message_request:
+                message_log_fields = _safe_message_log_fields(body)
+                _log_http_message_request(message_log_fields)
             try:
                 api = registry_api
                 if api is None:
                     status, payload, extra = 404, {'error': 'Not found'}, {}
                 else:
                     status, payload, extra = api.handle(self.command, path, self.headers, body)
-            except Exception:
+            except Exception as error:
                 # Do not include exceptions or request data in logs or responses.
                 status, payload, extra = 503, {'error': 'Registry temporarily unavailable'}, {}
+                handler_error_type = type(error).__name__
             encoded = (json.dumps(payload, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
-            self.reply(status, encoded, 'application/json; charset=utf-8', extra=extra)
+            if not is_message_request:
+                self.reply(status, encoded, 'application/json; charset=utf-8', extra=extra)
+                return
+            response_write = 'completed'
+            write_error_type = None
+            try:
+                self.reply(status, encoded, 'application/json; charset=utf-8', extra=extra)
+            except OSError as error:
+                self.close_connection = True
+                response_write = 'failed'
+                write_error_type = type(error).__name__
+            _log_http_message_response(status, response_write, request_started,
+                                       message_log_fields, write_error_type or handler_error_type)
 
         def reject(self):
             self.reply(405, b'Method not allowed\n', 'text/plain; charset=utf-8',
@@ -479,6 +558,9 @@ def handler_for(host, port, username, password, agent_id='shared', registry_api=
 
 
 def main():
+    logging.basicConfig(level=logging.INFO,
+                        format='%(asctime)s %(levelname)s %(name)s %(message)s',
+                        stream=sys.stderr)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--host', required=True, help='Public network DNS name or IPv4 address; never a URI')
     parser.add_argument('--amqp-port', type=int, default=5672)
