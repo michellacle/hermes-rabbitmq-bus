@@ -5,6 +5,7 @@ import asyncio
 import dataclasses
 import importlib.util
 import logging
+from typing import Any
 
 from gateway.config import Platform
 from gateway.platforms.access_policy_mixin import OwnAccessPolicyMixin
@@ -23,14 +24,6 @@ PRESENCE_INTERVAL = 30
 
 class RabbitMQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     ALLOW_ALL_ENV_PREFIX = "RABBITMQ"
-
-    @property
-    def authorization_is_upstream(self) -> bool:
-        """Consumer validates publisher identity and the current Config.allowed roster before dispatch.
-
-        Hermes' durable native admission must carry that upstream authorization through its re-check.
-        """
-        return True
 
     def __init__(self, config):
         super().__init__(config, Platform("rabbitmq_bus"))
@@ -240,7 +233,7 @@ def env_enablement():
 
 
 def register(ctx):
-    kwargs = dict(name="rabbitmq_bus", label="RabbitMQ Bus", adapter_factory=RabbitMQAdapter,
+    kwargs: dict[str, Any] = dict(name="rabbitmq_bus", label="RabbitMQ Bus", adapter_factory=RabbitMQAdapter,
                   check_fn=check_requirements, validate_config=validate_config,
                   env_enablement_fn=env_enablement,
                   required_env=["RABBITMQ_URL", "RABBITMQ_AGENT_ID"],
@@ -250,6 +243,8 @@ def register(ctx):
         known = {f.name for f in dataclasses.fields(PlatformEntry)}
         if "display_tier" in known:
             kwargs["display_tier"] = "minimal"
+        if "trusted_inbound" in known:
+            kwargs["trusted_inbound"] = True
     except (ImportError, TypeError):
         pass
     ctx.register_platform(**kwargs)

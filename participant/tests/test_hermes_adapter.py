@@ -22,10 +22,12 @@ except ImportError:
 @unittest.skipUnless(HERMES_AVAILABLE, "set HERMES_SOURCE and use the Hermes runtime")
 class HermesAdapterTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        from dataclasses import replace
         from gateway.platform_registry import PlatformEntry, platform_registry
         metadata = {}
         adapter.register(types.SimpleNamespace(register_platform=lambda **kw: metadata.update(kw)))
         self.platform_entry = PlatformEntry(**metadata)
+        self.policy_entry = replace(self.platform_entry, trusted_inbound=False)
         platform_registry.register(self.platform_entry)
         self.addCleanup(platform_registry.unregister, "rabbitmq_bus")
         cfg = types.SimpleNamespace(agent="bob", allowed={"alice"}, url="redacted")
@@ -78,6 +80,7 @@ class HermesAdapterTests(unittest.IsolatedAsyncioTestCase):
         adapter.register(types.SimpleNamespace(register_platform=lambda **kw: captured.append(kw)))
         inspect.signature(PluginContext.register_platform).bind(None, **captured[0])
         self.assertEqual(captured[0]["name"], "rabbitmq_bus")
+        self.assertTrue(captured[0]["trusted_inbound"])
 
     def _gateway_authz_harness(self):
         from gateway.authz_mixin import GatewayAuthorizationMixin
@@ -117,7 +120,7 @@ class HermesAdapterTests(unittest.IsolatedAsyncioTestCase):
         )
         runner = self._gateway_authz_harness()
         self.assertFalse(self.platform_entry.allowed_users_env)
-        with mock.patch("gateway.authz_mixin._registry_entry", return_value=self.platform_entry), \
+        with mock.patch("gateway.authz_mixin._registry_entry", return_value=self.policy_entry), \
              mock.patch("gateway.authz_mixin._auth_env",
                         side_effect=lambda name: "hermes" if name == "RABBITMQ_ALLOWED_AGENTS" else ""):
             self.assertTrue(runner._is_user_authorized(source))
@@ -133,7 +136,7 @@ class HermesAdapterTests(unittest.IsolatedAsyncioTestCase):
             user_id="unregistered-peer", user_name="unregistered-peer",
         )
         runner = self._gateway_authz_harness()
-        with mock.patch("gateway.authz_mixin._registry_entry", return_value=self.platform_entry), \
+        with mock.patch("gateway.authz_mixin._registry_entry", return_value=self.policy_entry), \
              mock.patch("gateway.authz_mixin._auth_env",
                         side_effect=lambda name: "hermes" if name == "RABBITMQ_ALLOWED_AGENTS" else ""):
             self.assertFalse(runner._is_user_authorized(source))
@@ -154,7 +157,7 @@ class HermesAdapterTests(unittest.IsolatedAsyncioTestCase):
         )
         runner = self._gateway_authz_harness()
         self.assertFalse(self.bus.bus_config.registry_url)
-        with mock.patch("gateway.authz_mixin._registry_entry", return_value=self.platform_entry), \
+        with mock.patch("gateway.authz_mixin._registry_entry", return_value=self.policy_entry), \
              mock.patch("gateway.authz_mixin._auth_env",
                         side_effect=lambda name: "manual-peer" if name == "RABBITMQ_ALLOWED_AGENTS" else ""):
             self.assertTrue(runner._is_user_authorized(allowed))
@@ -182,7 +185,7 @@ class HermesAdapterTests(unittest.IsolatedAsyncioTestCase):
             self.bus.bus_config = config
             return True
 
-        with mock.patch("gateway.authz_mixin._registry_entry", return_value=self.platform_entry), \
+        with mock.patch("gateway.authz_mixin._registry_entry", return_value=self.policy_entry), \
              mock.patch("gateway.authz_mixin._auth_env",
                         side_effect=lambda name: "hermes" if name == "RABBITMQ_ALLOWED_AGENTS" else ""):
             self.assertFalse(runner._is_user_authorized(source))
@@ -283,10 +286,7 @@ class HermesAdapterTests(unittest.IsolatedAsyncioTestCase):
                     text="fail-closed", message_type=MessageType.TEXT, source=denied_source,
                     message_id="native-authz-fail-closed", allow_gateway_control=False,
                 )
-                with mock.patch.object(
-                    adapter.RabbitMQAdapter, "authorization_is_upstream",
-                    new_callable=mock.PropertyMock, return_value=False,
-                ):
+                with mock.patch("gateway.authz_mixin._registry_entry", return_value=self.policy_entry):
                     with self.assertRaises(AuthorityRefusal):
                         snapshot_native(runner, denied_event)
 
