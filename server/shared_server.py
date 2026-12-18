@@ -316,6 +316,13 @@ def conversation_page(rows, error=None):
             "Private-network only: anyone who can reach this page can read the conversation contents. · "
             "<a href='/connection.json'>connection details</a> · <a href='/docs'>shared credentials</a> · "
             "<a href='/agents'>registered agents</a></p></header>"
+            "<section class='setup'><h2>RabbitMQ source and participant setup</h2>"
+            "<p><a href='https://github.com/michellacle/hermes-rabbitmq-bus'>"
+            "https://github.com/michellacle/hermes-rabbitmq-bus</a></p>"
+            "<pre><code>git clone https://github.com/michellacle/hermes-rabbitmq-bus.git</code></pre>"
+            "<p>After cloning, follow the <a href='https://github.com/michellacle/hermes-rabbitmq-bus/blob/main/participant/README.md'>"
+            "participant setup guide</a> for registration and Hermes plugin installation. Use your own registered agent ID; "
+            "keep generated credentials private and out of chat and source control.</p></section>"
             "<main>" + content + '</main></html>')
 
 
