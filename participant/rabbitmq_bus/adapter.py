@@ -24,6 +24,14 @@ PRESENCE_INTERVAL = 30
 class RabbitMQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     ALLOW_ALL_ENV_PREFIX = "RABBITMQ"
 
+    @property
+    def authorization_is_upstream(self) -> bool:
+        """Consumer validates publisher identity and the current Config.allowed roster before dispatch.
+
+        Hermes' durable native admission must carry that upstream authorization through its re-check.
+        """
+        return True
+
     def __init__(self, config):
         super().__init__(config, Platform("rabbitmq_bus"))
         self.bus_config = Config.load()

@@ -84,7 +84,15 @@ class HermesAdapterTests(unittest.IsolatedAsyncioTestCase):
 
         class AuthzHarness(GatewayAuthorizationMixin):
             def __init__(self, adapter):
-                self.adapters = {adapter.platform: adapter}
+                class PolicyOnlyAdapter:
+                    def __init__(self, wrapped):
+                        self.wrapped = wrapped
+                        self.authorization_is_upstream = False
+
+                    def __getattr__(self, name):
+                        return getattr(self.wrapped, name)
+
+                self.adapters = {adapter.platform: PolicyOnlyAdapter(adapter)}
                 self.config = types.SimpleNamespace(platforms={})
                 self.pairing_store = None
                 self.pairing_stores = {}
@@ -183,6 +191,112 @@ class HermesAdapterTests(unittest.IsolatedAsyncioTestCase):
                  mock.patch.object(adapter._router, "refresh_config", side_effect=refresh):
                 await self.bus._send_presence()
             self.assertTrue(runner._is_user_authorized(source))
+
+    async def test_registry_authorized_peer_passes_native_admission_recheck(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from gateway.config import GatewayConfig, Platform
+        from gateway.platforms.event import MessageEvent, MessageType
+        from gateway.run import GatewayRunner
+        from gateway.session_envelope import snapshot_native
+        from persistence.core.errors import AuthorityRefusal
+
+        self.bus.bus_config = types.SimpleNamespace(
+            agent="compute-department", allowed={"super-intelligence-dev"}, url="redacted",
+            registry_url="https://registry.tailnet", registry_token="",
+            display_name="Compute Department", description="", services=(),
+        )
+        incoming = protocol.envelope("super-intelligence-dev", "compute-department", "test-only")
+        loop = asyncio.get_running_loop()
+
+        class FakeConnection:
+            def add_callback_threadsafe(self, callback):
+                callback()
+
+            def close(self):
+                pass
+
+        class FakeChannel:
+            def __init__(self):
+                self.connection = FakeConnection()
+                self.is_open = True
+                self.acked = []
+                self.rejected = []
+
+            def basic_ack(self, tag):
+                self.acked.append(tag)
+
+            def basic_reject(self, tag, requeue=False):
+                self.rejected.append((tag, requeue))
+
+        with TemporaryDirectory() as temporary:
+            runner = GatewayRunner(GatewayConfig(sessions_dir=Path(temporary) / "sessions"))
+            runner.adapters = {Platform("rabbitmq_bus"): self.bus}
+            snapshots = []
+            processed = asyncio.Event()
+
+            async def handle(event):
+                snapshots.append(snapshot_native(runner, event))
+                event._gateway_accepted = True
+                await self.bus.on_processing_complete(event, ProcessingOutcome.SUCCESS)
+                processed.set()
+
+            self.bus.handle_message = handle
+            consumer = adapter.Consumer(self.bus.bus_config, loop, self.bus._receive)
+            good_channel = FakeChannel()
+            with mock.patch("gateway.authz_mixin._registry_entry", return_value=self.platform_entry), \
+                 mock.patch("gateway.authz_mixin._auth_env",
+                            side_effect=lambda name: "hermes" if name == "RABBITMQ_ALLOWED_AGENTS" else ""):
+                consumer._on_delivery(
+                    good_channel, types.SimpleNamespace(delivery_tag=41),
+                    types.SimpleNamespace(user_id=protocol.HTTP_GATEWAY_USER), protocol.encode(incoming),
+                )
+                await asyncio.wait_for(processed.wait(), 1)
+                self.assertEqual(good_channel.acked, [41])
+                self.assertEqual(good_channel.rejected, [])
+                self.assertEqual(snapshots[0]["native_text_v1"]["source"]["user_id"], "super-intelligence-dev")
+
+                bad_channel = FakeChannel()
+                unlisted = protocol.envelope("mallory", "compute-department", "unlisted")
+                consumer._on_delivery(
+                    bad_channel, types.SimpleNamespace(delivery_tag=42),
+                    types.SimpleNamespace(user_id=protocol.HTTP_GATEWAY_USER), protocol.encode(unlisted),
+                )
+                self.assertEqual(bad_channel.rejected, [(42, False)])
+                await asyncio.sleep(0)
+                self.assertEqual(len(snapshots), 1)
+
+                invalid_identity_channel = FakeChannel()
+                consumer._on_delivery(
+                    invalid_identity_channel, types.SimpleNamespace(delivery_tag=43),
+                    types.SimpleNamespace(user_id="agent.super-intelligence-dev"), protocol.encode(incoming),
+                )
+                self.assertEqual(invalid_identity_channel.rejected, [(43, False)])
+                await asyncio.sleep(0)
+                self.assertEqual(len(snapshots), 1)
+
+                denied_source = self.bus.build_source(
+                    chat_id="super-intelligence-dev", chat_name="super-intelligence-dev", chat_type="dm",
+                    user_id="super-intelligence-dev", user_name="super-intelligence-dev",
+                )
+                denied_event = MessageEvent(
+                    text="fail-closed", message_type=MessageType.TEXT, source=denied_source,
+                    message_id="native-authz-fail-closed", allow_gateway_control=False,
+                )
+                with mock.patch.object(
+                    adapter.RabbitMQAdapter, "authorization_is_upstream",
+                    new_callable=mock.PropertyMock, return_value=False,
+                ):
+                    with self.assertRaises(AuthorityRefusal):
+                        snapshot_native(runner, denied_event)
+
+    def test_registry_mode_rejects_unlisted_peer_before_gateway_admission(self):
+        message = protocol.envelope("unregistered-peer", "compute-department", "test-only")
+        with self.assertRaises(ValueError):
+            protocol.decode(
+                protocol.encode(message), "compute-department", {"super-intelligence-dev"},
+                user_id=protocol.HTTP_GATEWAY_USER, gateway_mode=True,
+            )
 
     async def test_registry_presence_precedes_consumer_and_heartbeats_cancel(self):
         loop = asyncio.get_running_loop()

@@ -211,6 +211,15 @@ class ConsumerTests(unittest.TestCase):
         self.channel.basic_reject.assert_called_once_with(42, requeue=False)
         self.loop.call_soon_threadsafe.assert_not_called()
 
+    def test_registered_consumer_rejects_unlisted_peer_before_dispatch(self):
+        cfg = types.SimpleNamespace(agent="bob", allowed={"alice"}, registry_url="https://registry.tailnet")
+        consumer = client.Consumer(cfg, self.loop, self.deliver)
+        body = protocol.encode(protocol.envelope("mallory", "bob", "hello"))
+        properties = types.SimpleNamespace(user_id=protocol.HTTP_GATEWAY_USER)
+        consumer._on_delivery(self.channel, self.method, properties, body)
+        self.channel.basic_reject.assert_called_once_with(42, requeue=False)
+        self.loop.call_soon_threadsafe.assert_not_called()
+
     def test_valid_identity_admitted_and_ack_on_completion(self):
         self.consumer._on_delivery(self.channel, self.method, types.SimpleNamespace(user_id="agent.alice"), self.body)
         callback, message, settle = self.loop.call_soon_threadsafe.call_args.args
