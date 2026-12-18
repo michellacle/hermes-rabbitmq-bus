@@ -30,8 +30,6 @@ def token(value, label):
 def envelope(sender, recipient, text, *, kind="request", correlation_id=None, in_reply_to=None):
     agent_id(sender)
     agent_id(recipient)
-    if sender == recipient:
-        raise ValueError("sending to self is not allowed")
     if kind not in ("request", "response") or not isinstance(text, str) or not text.strip():
         raise ValueError("invalid message kind or empty text")
     message_id = str(uuid.uuid4())
@@ -63,7 +61,7 @@ def decode(body, recipient, allowed, *, user_id):
     # This is meaningful only with a trusted broker and no impersonator users.
     if not isinstance(user_id, str) or user_id != principal(sender):
         raise ValueError("missing or mismatched publisher identity")
-    if sender not in allowed or sender == recipient or data.get("recipient") != recipient:
+    if sender not in allowed or data.get("recipient") != recipient:
         raise ValueError("unauthorized sender or wrong recipient")
     token(data.get("message_id"), "message ID")
     token(data.get("correlation_id"), "correlation ID")

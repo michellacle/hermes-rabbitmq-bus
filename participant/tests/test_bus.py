@@ -35,8 +35,15 @@ class ProtocolTests(unittest.TestCase):
             protocol.decode(protocol.encode(msg), "bob", {"mallory"}, user_id="agent.alice")
         with self.assertRaises(ValueError):
             protocol.envelope("alice", "bob", "x" * 300000)
+        # A message addressed to a different recipient is rejected even when the sender is allowed.
         with self.assertRaises(ValueError):
-            protocol.envelope("alice", "alice", "hi")
+            protocol.decode(protocol.encode(msg), "carol", {"alice"}, user_id="agent.alice")
+
+    def test_allows_self_send(self):
+        # Shared-identity deployments rely on sender == recipient being permitted.
+        msg = protocol.envelope("shared", "shared", "loopback")
+        decoded = protocol.decode(protocol.encode(msg), "shared", {"shared"}, user_id="agent.shared")
+        self.assertEqual((decoded["sender"], decoded["recipient"]), ("shared", "shared"))
 
     def test_tool_registered_and_returns_publish_failure(self):
         registrations = []
