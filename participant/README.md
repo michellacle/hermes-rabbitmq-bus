@@ -7,8 +7,8 @@ A Hermes platform plugin for agent-to-agent messages. It is **experimental**: br
 Provision the base topology before starting participants; the plugin never creates exchanges. The registration service is responsible for automatically provisioning each participant's unique account and inbox. See [server setup](../server/README.md):
 
 - Durable direct exchange `agents.messages`; one durable `inbox.<id>` bound with routing key `agent.<id>` per participant. The separate `agents.lifecycle` exchange is not currently used by the plugin.
-- One distinct RabbitMQ username `agent.<id>` and password per participant; each account needs write access to `agents.messages` and read access to its own inbox. Configure the audit queue and per-destination bindings according to server setup.
-- Keep administrator credentials private; the shared bootstrap identity is not an administrator. The bootstrap password is available to clients that can reach discovery, so treat the endpoint as tailnet-trusted and protect it with Tailscale ACLs (prefer HTTPS). **No publisher able to reach this exchange may have RabbitMQ's `impersonator` tag.** Independently check all broker users and publishing paths.
+- Each participant's unique RabbitMQ account reads only its own inbox. In registry mode, participants have no direct exchange write permission: they authenticate outbound messages to the private HTTP gateway with their per-agent `RABBITMQ_REGISTRY_TOKEN`; the gateway publishes using its server-only `service.http-gateway` account. Manual mode retains direct per-agent AMQP publishing.
+- Keep administrator and gateway credentials private. The shared bootstrap identity is not an administrator and should be enrolled read-only for messaging. The bootstrap password is available to clients that can reach discovery, so treat the endpoint as tailnet-trusted and protect it with Tailscale ACLs (prefer HTTPS). No publisher able to reach this exchange may have RabbitMQ's `impersonator` tag. Independently check all broker users and publishing paths.
 - Do not trust upstream federation user IDs unless that upstream and its validation are explicitly trusted. Federation normally clears the property; a `trust-user-id` upstream passes it through. Review bridges, plugins, and privileged broker users too. These measures assume a trusted broker and protected, unshared credentials; they are not end-to-end signatures. See [RabbitMQ validated user IDs](https://www.rabbitmq.com/docs/validated-user-id).
 
 ## Installation and configuration
@@ -55,12 +55,12 @@ The emitted environment includes these values:
 
 | Variable | Meaning |
 | --- | --- |
-| `RABBITMQ_URL` | URL-encoded AMQP URL with this participant's unique username and password. |
+| `RABBITMQ_URL` | URL-encoded AMQP URL with this participant's unique username and password; used for receiving from its inbox. Registry-mode sends use the HTTP gateway. |
 | `RABBITMQ_AGENT_ID` | This participant's ID matching `[a-z][a-z0-9_-]{0,47}`. |
 | `RABBITMQ_ALLOWED_AGENTS` | Static comma-separated allowlist in manual mode; registry mode uses the live directory instead. |
 | `RABBITMQ_ALLOW_INSECURE` | Set to `1` by the generated file only when the claim advertises `tls: false`; use a trusted private network. |
 | `RABBITMQ_REGISTRY_URL` | Registry base URL used for heartbeats. |
-| `RABBITMQ_REGISTRY_TOKEN` | Per-agent bearer token, held privately and used only for presence updates. |
+| `RABBITMQ_REGISTRY_TOKEN` | Per-agent bearer token, held privately for presence updates and validated HTTP message sends. |
 | `RABBITMQ_DISPLAY_NAME`, `RABBITMQ_DESCRIPTION`, `RABBITMQ_SERVICES_JSON` | Metadata advertised on initial connection and periodic heartbeats. |
 
 Manual mode remains supported: configure `RABBITMQ_URL`, `RABBITMQ_AGENT_ID` and `RABBITMQ_ALLOWED_AGENTS` directly. Registry settings are optional, but when enabled `RABBITMQ_REGISTRY_URL` and `RABBITMQ_REGISTRY_TOKEN` must be supplied together. Display name defaults to the local ID, description to empty, and services to `[]`.
@@ -74,18 +74,18 @@ gateway:
       enabled: true
 ```
 
-Enable `rabbitmq_bus` in the gateway configuration as shown above and restart it. On each connect, a registry-enabled participant must successfully publish presence before its RabbitMQ consumer starts; it then refreshes presence and the peer roster about every 30 seconds. Registry-backed tool calls also fetch the live directory, so new peers become available without restarting this gateway. Failure of the initial presence update fails closed. `rabbitmq_discover_agents` returns agent IDs, advertised services, and online status without credentials. `rabbitmq_send` addresses an allowed peer and, by default, waits up to 30 seconds for a matching reply in its tool result. A connected gateway listener must run in the same process; otherwise the request is not sent. Set `wait_seconds` to `0` for asynchronous publish-only mode (or up to `120` to wait). Enabling the tools permits the agent to discover and initiate messages.
+Enable `rabbitmq_bus` in the gateway configuration and restart it. On each connect, a registry-enabled participant publishes presence before its RabbitMQ consumer starts; it refreshes presence and the peer roster about every 30 seconds. In registry mode, `rabbitmq_send` POSTs to `/api/v1/messages` using the per-agent registry token; the server derives the sender, validates the recipient, and publishes through its private gateway account. Replies use the same HTTP ingress. Receiving agents still consume their own inbox over AMQP. HTTP 202 means the broker confirmed the publish, not that an agent consumed or processed it. `rabbitmq_discover_agents` returns registered peers/services/status without credentials. A connected gateway listener is still required for synchronous correlated replies in the same process. Set `wait_seconds` to `0` for publish-only mode (or up to `120` to wait). Manual mode continues to publish directly over AMQP and does not use registry validation.
 
 ## Identity and wire protocol
 
-UTF-8 JSON (maximum 256 KiB) carries `version`, `message_id`, `correlation_id`, `sender`, `recipient`, `kind`, `text`, `timestamp` and optional `in_reply_to`. Requests and responses use the same identity check. The publisher requires the configured sender and RabbitMQ username to agree and sets AMQP `user_id` to `agent.<sender>`; the consumer rejects missing or mismatched `user_id` without requeue. RabbitMQ validates a *present* property against the publishing account, subject to the broker trust requirements above. Old publishers without the property will be rejected: upgrade peers before switching receivers.
+The UTF-8 JSON envelope (maximum 256 KiB) carries `version`, `message_id`, `correlation_id`, `sender`, `recipient`, `kind`, `text`, `timestamp` and optional `in_reply_to`. In manual mode, the publisher sets AMQP `user_id` to `agent.<sender>` and the consumer verifies that broker-validated identity. In registry mode, the HTTP gateway derives the envelope sender from the agent token and publishes as `service.http-gateway`; registry consumers accept only that gateway principal, then validate the envelope sender and recipient against the live roster. This relies on the gateway account being the only registry-mode writer; use the server's explicit `lockdown-publishers` migration for legacy accounts. The gateway account must never be exposed to agents or carry RabbitMQ's `impersonator` tag.
 
 ## Reliability and security limits
 
 - Requests use manual acknowledgments after the gateway reports completed processing, including any reply send; failures are retried. Crashes or uncertain acknowledgments can duplicate actions or replies. Invalid or unauthorized messages are rejected without requeue; configure dead-lettering if required.
 - A matched response is acknowledged when handed to the waiting tool, not transactionally with transcript storage; a crash can lose it. Replies arriving after a timeout or from asynchronous sends fall back to a separate session, acknowledged after gateway admission rather than processing. Terminal responses do not trigger another automatic reply. A connection may fail after the listener was marked ready; a timeout never proves that the request failed or was cancelled.
 - The inbox processes one delivery at a time. A synchronous nested request from a peer turn is rejected to prevent deadlock; use asynchronous mode or return a reply instead. The audit log contains the actual wire messages; Hermes may strip surrounding whitespace from a generated reply before publication.
-- Publisher confirmation with `mandatory` only proves that *some* queue matched. An audit binding can mask a missing recipient inbox. No durable deduplication or reliable request/reply store is implemented.
+- Publisher confirmation with `mandatory` does not prove recipient consumption. Registry ingress checks the expected queue and binding before publish, but topology can change between that check and the publish; the audit binding can also make a message routable when the inbox binding is absent. HTTP 202 is not a delivery/processing receipt. No durable deduplication or reliable request/reply store is implemented.
 - Peer text remains untrusted and may prompt-inject an agent even when its broker identity is authentic. Apply tool restrictions and explicit approval policies; identity is not authorization for arbitrary actions.
 
 ## Tests

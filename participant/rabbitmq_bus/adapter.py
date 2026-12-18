@@ -11,7 +11,7 @@ from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 
 from .config import Config
-from .client import Consumer, publish_once
+from .client import Consumer, publish_message
 from .protocol import envelope
 from .registry_client import RegistryError, update_presence
 from .tools import _router
@@ -190,7 +190,7 @@ class RabbitMQAdapter(BasePlatformAdapter):
                 raise ValueError("reply target mismatch")
             data = envelope(self.bus_config.agent, chat_id, content, kind="response",
                             correlation_id=incoming["correlation_id"], in_reply_to=incoming["message_id"])
-            await asyncio.to_thread(publish_once, self.bus_config, data)
+            await asyncio.to_thread(publish_message, self.bus_config, data)
             return SendResult(success=True, message_id=data["message_id"])
         except Exception as exc:
             LOG.error("RabbitMQ reply failed (%s)", type(exc).__name__)

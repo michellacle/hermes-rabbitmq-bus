@@ -412,3 +412,38 @@ def update_presence(base: str, token: str, agent: str, metadata: dict) -> None:
                     expected=(200, 204), allow_empty=True)
     if data is not None and not isinstance(data, dict):
         raise RegistryError("registry returned an unexpected presence response")
+
+
+def send_message(base: str, token: str, *, message_id: str, recipient: str, kind: str,
+                 text: str, correlation_id: str, in_reply_to: str | None = None) -> dict:
+    """Ask the private gateway to authenticate sender and publish a message.
+
+    Sender identity is intentionally absent from the JSON body; the server
+    derives it from the per-agent bearer token.
+    """
+    try:
+        normalized_id = str(uuid.UUID(message_id))
+        if normalized_id != message_id:
+            raise ValueError
+        validate_agent_id(recipient)
+        if kind not in ("request", "response") or not isinstance(text, str) or not text.strip():
+            raise ValueError
+        for value in (correlation_id, in_reply_to):
+            if value is not None and (not isinstance(value, str) or len(value) > 128
+                                      or any(ord(ch) < 33 or ord(ch) > 126 for ch in value)):
+                raise ValueError
+        if not isinstance(correlation_id, str) or not correlation_id:
+            raise ValueError
+        payload = {"message_id": message_id, "recipient": recipient, "kind": kind,
+                   "text": text, "correlation_id": correlation_id}
+        if in_reply_to is not None:
+            payload["in_reply_to"] = in_reply_to
+    except (ValueError, TypeError, AttributeError):
+        raise RegistryError("invalid message request") from None
+    data = _request("POST", _api_url(base, "/api/v1/messages"), payload=payload,
+                    headers={"Authorization": _bearer(token)}, expected=(202,))
+    if (not isinstance(data, dict) or data.get("status") != "broker_confirmed"
+            or data.get("message_id") != message_id
+            or data.get("correlation_id") != correlation_id):
+        raise RegistryError("registry returned an unexpected message response")
+    return data

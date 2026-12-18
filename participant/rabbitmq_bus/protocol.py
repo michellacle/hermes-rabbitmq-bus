@@ -8,6 +8,7 @@ import uuid
 
 AGENT_RE = re.compile(r"[a-z][a-z0-9_-]{0,47}\Z")
 MAX_BODY = 262144
+HTTP_GATEWAY_USER = "service.http-gateway"
 
 
 def agent_id(value):
@@ -50,16 +51,18 @@ def encode(data):
     return body
 
 
-def decode(body, recipient, allowed, *, user_id):
+def decode(body, recipient, allowed, *, user_id, gateway_mode=False):
     if len(body) > MAX_BODY:
         raise ValueError("message exceeds 256 KiB")
     data = json.loads(body.decode("utf-8"))
     if not isinstance(data, dict) or data.get("version") != 1 or isinstance(data.get("version"), bool):
         raise ValueError("invalid envelope version")
     sender = agent_id(data.get("sender"))
-    # RabbitMQ validates a supplied user_id against the publishing account.
-    # This is meaningful only with a trusted broker and no impersonator users.
-    if not isinstance(user_id, str) or user_id != principal(sender):
+    # In registry mode the HTTP gateway is the sole RabbitMQ publisher. It
+    # derives sender from a per-agent bearer token; participants may not write
+    # directly. Manual mode keeps the per-agent broker-validated user_id path.
+    expected_user = HTTP_GATEWAY_USER if gateway_mode else principal(sender)
+    if not isinstance(user_id, str) or user_id != expected_user:
         raise ValueError("missing or mismatched publisher identity")
     if sender not in allowed or data.get("recipient") != recipient:
         raise ValueError("unauthorized sender or wrong recipient")

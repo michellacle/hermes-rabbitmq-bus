@@ -9,6 +9,7 @@ import logging
 import threading
 import time
 
+from . import registry_client
 from .protocol import agent_id, decode, encode, principal
 
 LOG = logging.getLogger(__name__)
@@ -51,6 +52,28 @@ def publish_once(config, data):
     finally:
         if conn.is_open:
             conn.close()
+
+
+def publish_message(config, data):
+    """Route registry-backed sends through HTTP; retain AMQP for manual mode."""
+    sender = agent_id(data.get("sender"))
+    if sender != config.agent:
+        raise ValueError("message sender does not match configured agent")
+    if getattr(config, "registry_url", None):
+        registry_token = getattr(config, "registry_token", None)
+        if not registry_token:
+            raise ValueError("registry token is required for HTTP message delivery")
+        result = registry_client.send_message(
+            config.registry_url, registry_token,
+            message_id=data["message_id"], recipient=data["recipient"],
+            kind=data["kind"], text=data["text"],
+            correlation_id=data["correlation_id"],
+            in_reply_to=data.get("in_reply_to"),
+        )
+        return result
+    publish_once(config, data)
+    return {"status": "broker_confirmed", "message_id": data["message_id"],
+            "correlation_id": data["correlation_id"]}
 
 
 class Consumer:
@@ -118,7 +141,8 @@ class Consumer:
     def _on_delivery(self, channel, method, properties, body):
         try:
             data = decode(body, self.config.agent, self.config.allowed,
-                          user_id=getattr(properties, "user_id", None))
+                          user_id=getattr(properties, "user_id", None),
+                          gateway_mode=bool(getattr(self.config, "registry_url", None)))
         except (ValueError, UnicodeError, TypeError):
             LOG.warning("Rejecting invalid or unauthorized message; no requeue")
             channel.basic_reject(method.delivery_tag, requeue=False)

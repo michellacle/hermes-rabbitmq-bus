@@ -26,6 +26,10 @@ SERVICE_NAME = re.compile(r'^[a-z][a-z0-9_-]{0,47}$')
 REGISTRATION_ID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 BEARER_TOKEN = re.compile(r'^[A-Za-z0-9_-]+$')
 MAX_BODY_BYTES = 32 * 1024
+MAX_MESSAGE_REQUEST_BYTES = 300 * 1024
+MAX_MESSAGE_BYTES = 256 * 1024
+MESSAGE_ID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+MESSAGE_TOKEN = re.compile(r'^[!-~]{1,128}$')
 MAX_PENDING = 128
 PENDING_TTL_SECONDS = 7 * 24 * 60 * 60
 PRESENCE_ONLINE_SECONDS = 120
@@ -347,7 +351,7 @@ class RegistryAPI:
     """HTTP-independent registry contract used by shared_server."""
 
     def __init__(self, shared_username, shared_password, amqp_host, amqp_port=5672,
-                 management_api=None, state_file=None):
+                 management_api=None, state_file=None, message_publisher=None):
         if not isinstance(shared_username, str) or not shared_username or ':' in shared_username:
             raise ValueError('Invalid shared username')
         if not valid_host(amqp_host) or not isinstance(amqp_port, int) or not 1 <= amqp_port <= 65535:
@@ -357,6 +361,7 @@ class RegistryAPI:
         self.amqp_host = amqp_host
         self.amqp_port = amqp_port
         self.management_api = management_api
+        self.message_publisher = message_publisher
         self.store = StateStore(state_file)
 
     @staticmethod
@@ -411,7 +416,8 @@ class RegistryAPI:
     def _provision_locked(self, state, record):
         """Provision a unique broker identity while the cross-process lock is held."""
         try:
-            bus.enroll(self.management_api, record['agent_id'], record['amqp_password'])
+            bus.enroll(self.management_api, record['agent_id'], record['amqp_password'],
+                       allow_direct_publish=False)
         except Exception:
             record['status'] = 'provisioning'
             record['provisioning_error'] = 'Broker provisioning incomplete; inspect existing resources before retrying.'
@@ -613,10 +619,110 @@ class RegistryAPI:
             tx.save()
             return self._response(200, _roster_entry(record, now))
 
+    def _messages(self, method, path, headers, body):
+        if path != '/api/v1/messages':
+            return None
+        if method != 'POST':
+            return self._response(405, {'error': 'Method not allowed'}, {'Allow': 'POST'})
+        sender_token = self._bearer(headers)
+        if sender_token is None:
+            return self._unauthorized()
+        payload = self._json_body(body)
+        required = {'message_id', 'recipient', 'kind', 'text', 'correlation_id'}
+        if not required <= set(payload) or set(payload) - (required | {'in_reply_to'}):
+            raise RegistryError(400, 'Invalid message body')
+        message_id = payload.get('message_id')
+        if not isinstance(message_id, str) or not MESSAGE_ID.fullmatch(message_id):
+            raise RegistryError(400, 'Invalid message ID')
+        try:
+            if str(uuid.UUID(message_id)) != message_id:
+                raise ValueError
+        except (ValueError, TypeError, AttributeError):
+            raise RegistryError(400, 'Invalid message ID') from None
+        recipient = validate_agent_id(payload.get('recipient'))
+        kind = payload.get('kind')
+        text = payload.get('text')
+        correlation_id = payload.get('correlation_id')
+        in_reply_to = payload.get('in_reply_to')
+        if kind not in ('request', 'response') or not isinstance(text, str) or not text.strip():
+            raise RegistryError(400, 'Invalid message body')
+        if not isinstance(correlation_id, str) or not MESSAGE_TOKEN.fullmatch(correlation_id):
+            raise RegistryError(400, 'Invalid correlation ID')
+        if in_reply_to is not None and (not isinstance(in_reply_to, str) or
+                                        not MESSAGE_TOKEN.fullmatch(in_reply_to)):
+            raise RegistryError(400, 'Invalid reply ID')
+        try:
+            text_bytes = text.encode('utf-8')
+        except UnicodeEncodeError:
+            raise RegistryError(400, 'Invalid message text') from None
+        if len(text_bytes) > MAX_MESSAGE_BYTES:
+            raise RegistryError(413, 'Message too large')
+
+        now = time.time()
+        sender = None
+        recipient_exists = False
+        with self.store.transaction() as tx:
+            if _purge_expired(tx.state, now):
+                tx.save()
+            for record in tx.state['registrations'].values():
+                if record.get('status') != 'claimed':
+                    continue
+                stored_hash = record.get('registry_token_hash')
+                if isinstance(stored_hash, str) and hmac.compare_digest(
+                        stored_hash, _token_hash(sender_token)):
+                    sender = record['agent_id']
+                    break
+            recipient_exists = any(record.get('agent_id') == recipient and
+                                   record.get('status') == 'claimed'
+                                   for record in tx.state['registrations'].values())
+        if sender is None:
+            return self._unauthorized()
+        if not recipient_exists:
+            return self._response(404, {'error': 'Recipient not found'})
+        if self.management_api is None or self.message_publisher is None:
+            return self._response(503, {'error': 'Message service unavailable'})
+
+        queue = 'inbox.' + recipient
+        queue_path = f'queues/{bus.segment(VHOST)}/{bus.segment(queue)}'
+        binding_path = (f'bindings/{bus.segment(VHOST)}/e/{bus.segment(bus.MESSAGES)}'
+                        f'/q/{bus.segment(queue)}')
+        try:
+            queue_state = self.management_api.request('GET', queue_path, missing_ok=True)
+            bindings = self.management_api.request('GET', binding_path, missing_ok=True)
+        except Exception:
+            return self._response(503, {'error': 'Recipient routing temporarily unavailable'})
+        routed_to_recipient = (queue_state is not None and isinstance(bindings, list) and
+                               any(binding.get('routing_key') == 'agent.' + recipient and
+                                   binding.get('arguments') == {} for binding in bindings
+                                   if isinstance(binding, dict)))
+        if not routed_to_recipient:
+            return self._response(409, {'error': 'Recipient inbox unavailable'})
+
+        message = {'version': 1, 'message_id': message_id,
+                   'correlation_id': correlation_id, 'sender': sender,
+                   'recipient': recipient, 'kind': kind, 'text': text,
+                   'timestamp': datetime.now(timezone.utc).isoformat()}
+        if in_reply_to is not None:
+            message['in_reply_to'] = in_reply_to
+        encoded = json.dumps(message, ensure_ascii=False, separators=(',', ':'),
+                             allow_nan=False).encode('utf-8')
+        if len(encoded) > MAX_MESSAGE_BYTES:
+            return self._response(413, {'error': 'Message too large'})
+        try:
+            confirmed = self.message_publisher.publish(message)
+        except Exception:
+            return self._response(503, {'error': 'Message publish failed or outcome unknown'})
+        if confirmed is False:
+            return self._response(503, {'error': 'Message publish failed or outcome unknown'})
+        return self._response(202, {'status': 'broker_confirmed',
+                                    'message_id': message_id,
+                                    'correlation_id': correlation_id})
+
     def handle(self, method, path, headers, body=b''):
         """Return ``(status, JSON payload, response headers)`` without logging input."""
         try:
-            if len(body) > MAX_BODY_BYTES:
+            body_limit = MAX_MESSAGE_REQUEST_BYTES if path == '/api/v1/messages' else MAX_BODY_BYTES
+            if len(body) > body_limit:
                 raise RegistryError(413, 'Request body too large')
             if not path.startswith('/api/v1/'):
                 return self._response(404, {'error': 'Not found'})
@@ -626,7 +732,11 @@ class RegistryAPI:
             result = self._agents(method, path, headers, body)
             if result is not None:
                 return result
+            result = self._messages(method, path, headers, body)
+            if result is not None:
+                return result
             return self._response(404, {'error': 'Not found'})
+
         except RegistryError as error:
             return self._response(error.status, {'error': error.message}, error.headers)
         except (StateError, OSError, ValueError, TypeError):

@@ -45,6 +45,18 @@ class FakeManagement:
         raise AssertionError('unexpected management operation')
 
 
+class FakePublisher:
+    def __init__(self):
+        self.messages = []
+        self.error = None
+
+    def publish(self, data):
+        if self.error is not None:
+            raise self.error
+        self.messages.append(dict(data))
+        return True
+
+
 class RegistryHTTPTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -53,9 +65,11 @@ class RegistryHTTPTests(unittest.TestCase):
         self.bootstrap_user = 'agent.shared'
         self.bootstrap_password = secrets.token_urlsafe(32)
         self.management = FakeManagement()
+        self.publisher = FakePublisher()
         self.api = registry.RegistryAPI(
             self.bootstrap_user, self.bootstrap_password, 'broker.local', 5672,
-            management_api=self.management, state_file=self.state_file)
+            management_api=self.management, state_file=self.state_file,
+            message_publisher=self.publisher)
         self.server = ThreadingHTTPServer(
             ('127.0.0.1', 0),
             shared_server.handler_for('broker.local', 5672, self.bootstrap_user,
@@ -129,6 +143,7 @@ class RegistryHTTPTests(unittest.TestCase):
         self.assertIn('users/agent.alice', self.management.objects)
         self.assertIn('queues/hermes/inbox.alice', self.management.objects)
         self.assertIn('permissions/hermes/agent.alice', self.management.objects)
+        self.assertEqual(self.management.objects['permissions/hermes/agent.alice']['write'], '^$')
         self.assertEqual(self.state_record(payload['registration_id'])['status'], 'registered')
 
         status = self.request('GET', '/api/v1/registrations/' + payload['registration_id'],
@@ -146,6 +161,89 @@ class RegistryHTTPTests(unittest.TestCase):
         duplicate_agent = self.new_payload(agent_id='alice')
         self.assertEqual(self.register(duplicate_agent)[0], 409)
         self.assertEqual(len([key for key in self.management.objects if key.startswith('users/')]), 1)
+
+    def claimed_agent(self, agent_id):
+        payload = self.new_payload(agent_id=agent_id)
+        self.assertEqual(self.register(payload)[0], 202)
+        claim = self.request('POST', f"/api/v1/registrations/{payload['registration_id']}/claim",
+                             headers=self.bearer_header(payload['claim_token']))
+        self.assertEqual(claim[0], 200)
+        self.assertEqual(self.request('POST', f"/api/v1/registrations/{payload['registration_id']}/ack",
+                                      headers=self.bearer_header(payload['claim_token']))[0], 200)
+        return self.decode(claim)['registry_token']
+
+    def send_payload(self, recipient='bob'):
+        return {'message_id': str(uuid.uuid4()), 'recipient': recipient,
+                'kind': 'request', 'text': 'hello from Alice',
+                'correlation_id': str(uuid.uuid4())}
+
+    def test_message_ingress_derives_sender_and_routes_to_registered_offline_peer(self):
+        alice_token = self.claimed_agent('alice')
+        self.claimed_agent('bob')
+        self.assertEqual(self.decode(self.request('GET', '/api/v1/agents/bob'))['status'], 'offline')
+        payload = self.send_payload()
+
+        response = self.request('POST', '/api/v1/messages', payload,
+                                headers=self.bearer_header(alice_token))
+        self.assertEqual(response[0], 202)
+        result = self.decode(response)
+        self.assertEqual(result, {'status': 'broker_confirmed',
+                                  'message_id': payload['message_id'],
+                                  'correlation_id': payload['correlation_id']})
+        self.assertEqual(len(self.publisher.messages), 1)
+        message = self.publisher.messages[0]
+        self.assertEqual(message['sender'], 'alice')
+        self.assertEqual(message['recipient'], 'bob')
+        self.assertEqual(message['text'], payload['text'])
+        self.assertEqual(message['message_id'], payload['message_id'])
+        self.assertNotIn('sender', payload)
+        self.assertEqual(message['kind'], 'request')
+        self.assertEqual(message['correlation_id'], payload['correlation_id'])
+        self.assertIn('timestamp', message)
+        self.assertNotIn(alice_token, response[2].decode())
+
+    def test_message_ingress_rejects_untrusted_sender_and_invalid_recipient(self):
+        alice_token = self.claimed_agent('alice')
+        self.claimed_agent('bob')
+        invalid_sender = dict(self.send_payload(), sender='mallory')
+        self.assertEqual(self.request('POST', '/api/v1/messages', invalid_sender,
+                                      headers=self.bearer_header(alice_token))[0], 400)
+        unknown = self.send_payload('not-registered')
+        self.assertEqual(self.request('POST', '/api/v1/messages', unknown,
+                                      headers=self.bearer_header(alice_token))[0], 404)
+        oversized = self.send_payload()
+        oversized['text'] = 'x' * registry.MAX_MESSAGE_BYTES
+        self.assertEqual(self.request('POST', '/api/v1/messages', oversized,
+                                      headers=self.bearer_header(alice_token))[0], 413)
+        self.assertEqual(self.publisher.messages, [])
+
+    def test_message_ingress_authentication_binding_and_publish_failures_are_safe(self):
+        alice_token = self.claimed_agent('alice')
+        self.claimed_agent('bob')
+        payload = self.send_payload()
+        self.assertEqual(self.request('POST', '/api/v1/messages', payload)[0], 401)
+        self.assertEqual(self.request('POST', '/api/v1/messages', payload,
+                                      headers=self.bearer_header(secrets.token_urlsafe(32)))[0], 401)
+
+        binding = 'bindings/hermes/e/agents.messages/q/inbox.bob'
+        self.management.bindings.pop(binding)
+        missing_route = self.request('POST', '/api/v1/messages', payload,
+                                     headers=self.bearer_header(alice_token))
+        self.assertEqual(missing_route[0], 409)
+        self.assertEqual(self.publisher.messages, [])
+        self.management.bindings[binding] = [{'routing_key': 'agent.bob', 'arguments': {}}]
+
+        self.publisher.error = RuntimeError('private gateway password')
+        failed = self.request('POST', '/api/v1/messages', payload,
+                              headers=self.bearer_header(alice_token))
+        self.assertEqual(failed[0], 503)
+        self.assertNotIn('private gateway password', failed[2].decode())
+
+    def test_message_route_is_in_openapi_and_non_post_is_refused(self):
+        document = json.loads(self.request('GET', '/openapi.json')[2])
+        self.assertIn('/api/v1/messages', document['paths'])
+        self.assertEqual(set(document['paths']['/api/v1/messages']), {'post'})
+        self.assertEqual(self.request('GET', '/api/v1/messages')[0], 405)
 
     def test_schema_limits_reserved_names_and_body_bound(self):
         for bad_id in ('audit', 'shared', '../x', 'Upper', 'a' * 49):

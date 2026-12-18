@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import registry
 import shared_server
 from rabbitmq_bus import registration, registry_client
-from test_registry import FakeManagement
+from test_registry import FakeManagement, FakePublisher
 
 
 class RegistryParticipantIntegrationTests(unittest.TestCase):
@@ -32,9 +32,10 @@ class RegistryParticipantIntegrationTests(unittest.TestCase):
         self.bootstrap_user = "agent.shared"
         self.bootstrap_password = secrets.token_urlsafe(32)
         self.management = FakeManagement()
+        self.publisher = FakePublisher()
         self.api = registry.RegistryAPI(
             self.bootstrap_user, self.bootstrap_password, "broker.local", 5672,
-            management_api=self.management,
+            management_api=self.management, message_publisher=self.publisher,
             state_file=str(Path(self.tmp.name) / "registry.json"),
         )
         self.server = ThreadingHTTPServer(
@@ -140,6 +141,52 @@ class RegistryParticipantIntegrationTests(unittest.TestCase):
         self.assertIn("users/agent.worker-b", self.management.objects)
         self.assertIn("queues/hermes/inbox.worker-b", self.management.objects)
         self.assertIn("permissions/hermes/agent.worker-b", self.management.objects)
+
+    def test_registered_participant_sends_through_validating_http_ingress(self):
+        credentials = {}
+        for agent_id in ("worker-a", "worker-b"):
+            state_file = Path(self.tmp.name) / f"{agent_id}.registration.json"
+            env_file = Path(self.tmp.name) / f"{agent_id}.env"
+            status = registration.register(
+                self.endpoint, agent_id, agent_id.title(), "HTTP transport test", "[]",
+                state_file, env_file, out=io.StringIO(),
+            )
+            self.assertEqual(status, "claimed")
+            credentials[agent_id] = registration._read_environment_file(env_file)
+
+        message_id = str(uuid.uuid4())
+        correlation_id = str(uuid.uuid4())
+        response = registry_client.send_message(
+            self.endpoint, credentials["worker-a"]["RABBITMQ_REGISTRY_TOKEN"],
+            message_id=message_id, recipient="worker-b", kind="request",
+            text="hello over HTTP", correlation_id=correlation_id,
+        )
+        self.assertEqual(response, {"status": "broker_confirmed", "message_id": message_id,
+                                    "correlation_id": correlation_id})
+        self.assertEqual(len(self.publisher.messages), 1)
+        message = self.publisher.messages[0]
+        self.assertEqual((message["sender"], message["recipient"], message["text"]),
+                         ("worker-a", "worker-b", "hello over HTTP"))
+        self.assertEqual(self.management.objects["permissions/hermes/agent.worker-a"]["write"], "^$")
+        self.assertEqual(self.management.objects["permissions/hermes/agent.worker-b"]["write"], "^$")
+        reply_id = str(uuid.uuid4())
+        reply = registry_client.send_message(
+            self.endpoint, credentials["worker-b"]["RABBITMQ_REGISTRY_TOKEN"],
+            message_id=reply_id, recipient="worker-a", kind="response",
+            text="reply over HTTP", correlation_id=correlation_id,
+            in_reply_to=message_id,
+        )
+        self.assertEqual(reply["status"], "broker_confirmed")
+        self.assertEqual(len(self.publisher.messages), 2)
+        response_envelope = self.publisher.messages[1]
+        self.assertEqual((response_envelope["sender"], response_envelope["recipient"],
+                          response_envelope["kind"], response_envelope["correlation_id"],
+                          response_envelope["in_reply_to"]),
+                         ("worker-b", "worker-a", "response", correlation_id, message_id))
+        audit_binding = "bindings/hermes/e/agents.messages/q/audit.log"
+        self.assertIn({"routing_key": "agent.worker-a", "arguments": {}},
+                      self.management.bindings[audit_binding])
+
 
     def test_run_command_recovers_an_interrupted_local_provisioning_attempt(self):
         self.management.fail_user_creation = True

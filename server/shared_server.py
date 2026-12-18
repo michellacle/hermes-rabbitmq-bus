@@ -10,7 +10,8 @@ from urllib.parse import urlsplit
 
 import bus
 from discovery import metadata as base_metadata
-from registry import DEFAULT_STATE_FILE, MAX_BODY_BYTES, RegistryAPI, StateError
+from registry import DEFAULT_STATE_FILE, MAX_BODY_BYTES, MAX_MESSAGE_REQUEST_BYTES, RegistryAPI, StateError
+from message_publisher import PikaMessagePublisher
 
 
 def shared_metadata(host, port, username, password, agent_id='shared', registry_enabled=False):
@@ -37,6 +38,8 @@ def shared_metadata(host, port, username, password, agent_id='shared', registry_
             'claim_auth': 'Client-generated high-entropy Bearer claim_token',
             'registration_mode': 'automatic after successful local RabbitMQ provisioning',
             'presence_auth': 'Bearer registry_token issued in the private claim response',
+            'message_auth': 'Bearer per-agent registry_token; sender is derived from the authenticated token',
+            'message_endpoint': 'POST /api/v1/messages; bridge publishes over local AMQP',
         }
     else:
         data['enrollment']['procedure'] = f'Use the shared participant account {username}; no self-enrollment API'
@@ -84,6 +87,15 @@ def shared_openapi(registry_enabled=False):
                 'put': {'summary': 'Update registered agent metadata and heartbeat',
                         'security': [{'RegistryBearer': []}],
                         'responses': {'200': {'description': 'Updated public metadata'}}}},
+            '/api/v1/messages': {
+                'post': {'summary': 'Validate and publish an agent message through RabbitMQ',
+                         'security': [{'RegistryBearer': []}],
+                         'responses': {'202': {'description': 'Broker confirmed publish; not proof of recipient processing'},
+                                       '400': {'description': 'Invalid message envelope'},
+                                       '401': {'description': 'Invalid agent token'},
+                                       '404': {'description': 'Recipient is not registered'},
+                                       '409': {'description': 'Recipient inbox is unavailable'},
+                                       '503': {'description': 'Broker publish unavailable or outcome unknown'}}}},
         })
     document = {
         'openapi': '3.0.3',
@@ -165,7 +177,10 @@ def handler_for(host, port, username, password, agent_id='shared', registry_api=
                         '<li>POST /api/v1/registrations/{registration_id}/claim</li>'
                         '<li>POST /api/v1/registrations/{registration_id}/ack</li>'
                         '<li>GET /api/v1/agents and /api/v1/agents/{agent_id}</li>'
-                        '<li>PUT /api/v1/agents/{agent_id}/presence with Bearer registry_token</li></ul>')
+                        '<li>PUT /api/v1/agents/{agent_id}/presence with Bearer registry_token</li>'
+                        '<li>POST /api/v1/messages with Bearer registry_token (sender derived from token)</li></ul>'
+                        '<p>Message HTTP 202 means RabbitMQ confirmed publish, not that the recipient consumed or processed it. '
+                        'The bridge publishes over local AMQP using its private restricted service account.</p>')
                 body = ("<!doctype html><html lang='en'><meta charset='utf-8'><title>Shared Hermes Bus</title>"
                         "<style>body{font:16px system-ui;max-width:70em;margin:2em auto;padding:0 1em}"
                         "code,pre{background:#eee;padding:.2em}pre{overflow:auto;padding:1em}</style>"
@@ -200,7 +215,8 @@ def handler_for(host, port, username, password, agent_id='shared', registry_api=
                     self.reply(400, json.dumps({'error': 'Invalid request framing'}), 'application/json')
                     return
                 length = int(raw_length)
-                if length > MAX_BODY_BYTES:
+                body_limit = MAX_MESSAGE_REQUEST_BYTES if path == '/api/v1/messages' else MAX_BODY_BYTES
+                if length > body_limit:
                     self.close_connection = True
                     self.reply(413, json.dumps({'error': 'Request body too large'}), 'application/json')
                     return
@@ -257,6 +273,8 @@ def main():
     parser.add_argument('--admin-user', help='Local RabbitMQ management administrator username')
     parser.add_argument('--admin-password-file',
                         help='Mode 0600 local file containing the RabbitMQ management password')
+    parser.add_argument('--gateway-credential-file',
+                        help='Mode 0600 local file for the restricted HTTP message publisher account')
     parser.add_argument('--management-port', type=int, default=15672)
     args = parser.parse_args()
     if not bus.valid_host(args.host):
@@ -273,13 +291,17 @@ def main():
         password = bus.read_secret(args.credential_file)
         registry_api = None
         if not args.no_registry:
-            if not args.admin_user or not args.admin_password_file:
-                parser.error('automatic registration requires --admin-user and --admin-password-file; admin access stays local')
+            if not args.admin_user or not args.admin_password_file or not args.gateway_credential_file:
+                parser.error('automatic registration and messages require local admin and gateway credential files')
             admin_password = bus.read_secret(args.admin_password_file)
+            gateway_password = bus.read_secret(args.gateway_credential_file)
             management_api = bus.Management(args.admin_user, admin_password, args.management_port)
+            bus.verify_message_gateway(management_api)
+            publisher = PikaMessagePublisher(gateway_password, port=args.amqp_port)
             registry_api = RegistryAPI(args.username, password, args.host, args.amqp_port,
-                                      management_api=management_api, state_file=args.registry_state_file)
-    except (bus.BrokerError, StateError, OSError) as error:
+                                       management_api=management_api, state_file=args.registry_state_file,
+                                       message_publisher=publisher)
+    except (bus.BrokerError, StateError, OSError, ImportError) as error:
         parser.error(str(error))
     try:
         with ThreadingHTTPServer((args.bind, args.port),

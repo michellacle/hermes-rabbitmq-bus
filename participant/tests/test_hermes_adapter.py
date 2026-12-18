@@ -42,7 +42,7 @@ class HermesAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event.source.user_id, "alice")
         self.assertFalse(event.allow_gateway_control)
         published = []
-        with mock.patch.object(adapter, "publish_once", side_effect=lambda cfg, data: published.append(data)):
+        with mock.patch.object(adapter, "publish_message", side_effect=lambda cfg, data: published.append(data)):
             result = await self.bus.send("alice", "answer", reply_to=incoming["message_id"])
         self.assertTrue(result.success)
         self.assertEqual(published[0]["kind"], "response")

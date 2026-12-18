@@ -179,9 +179,9 @@ def rabbitmq_send(args, **kwargs):
                 else:
                     error = "Cannot register request; it was not sent."
                 return json.dumps({"success": False, "error": error})
-        from .client import publish_once
+        from .client import publish_message
         publishing = True
-        publish_once(config, data)
+        publish_message(config, data)
         base = {"message_id": data["message_id"], "correlation_id": data["correlation_id"]}
         if not wait:
             return json.dumps({"success": True, "status": "broker_confirmed", **base})

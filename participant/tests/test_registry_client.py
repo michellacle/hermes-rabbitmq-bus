@@ -1,4 +1,5 @@
 """Mocked HTTP tests for the registration and presence client."""
+from email.message import Message
 import base64
 import io
 import json
@@ -129,6 +130,47 @@ class RegistryClientTests(unittest.TestCase):
         self.assertEqual(json.loads(request.data), {
             "display_name": "Alice", "description": "d",
             "services": [{"name": "research", "description": "Research"}]})
+
+    def test_send_message_uses_bearer_and_never_sends_sender_identity(self):
+        message_id = "12345678-1234-5678-1234-567812345678"
+        correlation_id = "87654321-4321-8765-4321-876543218765"
+        opener = self.opener([Response(202, {"status": "broker_confirmed",
+                                             "message_id": message_id,
+                                             "correlation_id": correlation_id})])
+        with mock.patch.object(registry.urllib.request, "build_opener", return_value=opener):
+            result = registry.send_message(
+                "https://registry.tailnet", "private-registry-token", message_id=message_id,
+                recipient="bob", kind="request", text="hello", correlation_id=correlation_id)
+        request = opener.open.call_args.args[0]
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(request.full_url, "https://registry.tailnet/api/v1/messages")
+        self.assertEqual(request.get_header("Authorization"), "Bearer private-registry-token")
+        payload = json.loads(request.data)
+        self.assertEqual(payload, {"message_id": message_id, "recipient": "bob", "kind": "request",
+                                   "text": "hello", "correlation_id": correlation_id})
+        self.assertNotIn("sender", payload)
+        self.assertEqual(result, {"status": "broker_confirmed", "message_id": message_id,
+                                  "correlation_id": correlation_id})
+
+    def test_send_message_validates_payload_and_redacts_http_errors(self):
+        with mock.patch.object(registry.urllib.request, "build_opener") as build:
+            with self.assertRaises(registry.RegistryError):
+                registry.send_message("https://registry.tailnet", "token", message_id="bad",
+                                      recipient="bob", kind="request", text="hello",
+                                      correlation_id="correlation")
+        build.assert_not_called()
+        secret = "private-message-body"
+        opener = self.opener([urllib.error.HTTPError(
+            "https://registry.tailnet/api/v1/messages", 503, "Unavailable", Message(),
+            io.BytesIO(secret.encode()))])
+        with mock.patch.object(registry.urllib.request, "build_opener", return_value=opener):
+            with self.assertRaises(registry.RegistryError) as caught:
+                registry.send_message("https://registry.tailnet", "private-registry-token",
+                                      message_id="12345678-1234-5678-1234-567812345678",
+                                      recipient="bob", kind="request", text=secret,
+                                      correlation_id="87654321-4321-8765-4321-876543218765")
+        self.assertNotIn(secret, str(caught.exception))
+        self.assertNotIn("private-registry-token", str(caught.exception))
 
     def test_claim_and_ack_use_claim_bearer_and_expected_paths(self):
         registration_id = "12345678-1234-5678-1234-567812345678"
