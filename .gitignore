@@ -8,8 +8,6 @@ __pycache__/
 !.env.example
 logs/
 audit-logs/
-tickets/
-*.jsonl
 *.log
 *.key
 *.pem
